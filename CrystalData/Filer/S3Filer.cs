@@ -50,6 +50,74 @@ public class S3Filer : FilerBase, IFiler
 
     #endregion
 
+    async Task<CrystalResult> IFiler.PrepareAndCheck(PrepareParam param, PathConfiguration configuration)
+    {
+        var directoryPath = string.Empty;
+        this.CrystalControl = param.CrystalControl;
+        if (this.CrystalControl.Options.EnableFilerLogger)
+        {
+            this.logger ??= this.CrystalControl.LogUnit.RootLogService.GetLogger<S3Filer>();
+        }
+
+        if (!this.CrystalControl.StorageKey.TryGetKey(this.bucket, out var accessKeyPair))
+        {// No access key
+            this.logger?.GetWriter(LogLevel.Fatal)?.Write(CrystalDataHashed.S3Filer.NoAccessKey, this.bucket);
+            return CrystalResult.NoAccess;
+        }
+
+        if (this.client == null)
+        {
+            try
+            {
+                this.client = new AmazonS3Client(accessKeyPair.AccessKeyId, accessKeyPair.SecretAccessKey);
+            }
+            catch
+            {
+                goto NoAccess;
+            }
+        }
+
+        // Write test.
+        directoryPath = configuration is FileConfiguration ? StorageHelper.PathToDirectoryAndFile(configuration.Path).Directory : configuration.Path;
+        if (!this.checkedPath.ContainsKey(directoryPath))
+        {// Only successful checks are cached, so a failed check is retried.
+            try
+            {
+                var path = StorageHelper.CombineWithSlash(directoryPath, WriteTestFile);
+                using (var ms = new MemoryStream())
+                {
+                    var request = new Amazon.S3.Model.PutObjectRequest() { BucketName = this.bucket, Key = path, InputStream = ms, };
+                    var response = await this.client.PutObjectAsync(request).ConfigureAwait(false);
+                    if (response.HttpStatusCode != System.Net.HttpStatusCode.OK)
+                    {
+                        goto NoAccess;
+                    }
+                }
+            }
+            catch
+            {
+                goto NoAccess;
+            }
+
+            this.checkedPath.TryAdd(directoryPath, true);
+        }
+
+        return CrystalResult.Success;
+
+NoAccess:
+        this.logger?.GetWriter(LogLevel.Fatal)?.Write(CrystalDataHashed.S3Filer.FailedToAccess, this.bucket, directoryPath);
+        return CrystalResult.NoAccess;
+    }
+
+    async Task IFiler.FlushAsync(bool terminate)
+    {
+        await this.WaitForCompletionAsync().ConfigureAwait(false);
+        if (terminate)
+        {
+            this.Dispose();
+        }
+    }
+
     protected override async Task ProcessJobAsync(FilerWork work, CancellationToken cancellationToken)
     {
         var worker = (S3Filer)this;
@@ -277,74 +345,6 @@ RepeatList:
     }
 
     bool IFiler.SupportsPartialWrite => false;
-
-    async Task<CrystalResult> IFiler.PrepareAndCheck(PrepareParam param, PathConfiguration configuration)
-    {
-        var directoryPath = string.Empty;
-        this.CrystalControl = param.CrystalControl;
-        if (this.CrystalControl.Options.EnableFilerLogger)
-        {
-            this.logger ??= this.CrystalControl.LogUnit.RootLogService.GetLogger<S3Filer>();
-        }
-
-        if (!this.CrystalControl.StorageKey.TryGetKey(this.bucket, out var accessKeyPair))
-        {// No access key
-            this.logger?.GetWriter(LogLevel.Fatal)?.Write(CrystalDataHashed.S3Filer.NoAccessKey, this.bucket);
-            return CrystalResult.NoAccess;
-        }
-
-        if (this.client == null)
-        {
-            try
-            {
-                this.client = new AmazonS3Client(accessKeyPair.AccessKeyId, accessKeyPair.SecretAccessKey);
-            }
-            catch
-            {
-                goto NoAccess;
-            }
-        }
-
-        // Write test.
-        directoryPath = configuration is FileConfiguration ? StorageHelper.PathToDirectoryAndFile(configuration.Path).Directory : configuration.Path;
-        if (!this.checkedPath.ContainsKey(directoryPath))
-        {// Only successful checks are cached, so a failed check is retried.
-            try
-            {
-                var path = StorageHelper.CombineWithSlash(directoryPath, WriteTestFile);
-                using (var ms = new MemoryStream())
-                {
-                    var request = new Amazon.S3.Model.PutObjectRequest() { BucketName = this.bucket, Key = path, InputStream = ms, };
-                    var response = await this.client.PutObjectAsync(request).ConfigureAwait(false);
-                    if (response.HttpStatusCode != System.Net.HttpStatusCode.OK)
-                    {
-                        goto NoAccess;
-                    }
-                }
-            }
-            catch
-            {
-                goto NoAccess;
-            }
-
-            this.checkedPath.TryAdd(directoryPath, true);
-        }
-
-        return CrystalResult.Success;
-
-NoAccess:
-        this.logger?.GetWriter(LogLevel.Fatal)?.Write(CrystalDataHashed.S3Filer.FailedToAccess, this.bucket, directoryPath);
-        return CrystalResult.NoAccess;
-    }
-
-    async Task IFiler.FlushAsync(bool terminate)
-    {
-        await this.WaitForCompletionAsync().ConfigureAwait(false);
-        if (terminate)
-        {
-            this.Dispose();
-        }
-    }
 
     protected override void Dispose(bool disposing)
     {

@@ -229,8 +229,7 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     /// <summary>
     /// Deletes this point's data and children and prevents subsequent acquisition.
     /// </summary>
-    /// <param name="forceDeleteAfter">The deletion deadline passed to child objects. This point always waits for its active data scope.
-    /// </param>
+    /// <param name="forceDeleteAfter">The deletion deadline passed to child objects. This point always waits for its active data scope.</param>
     /// <param name="writeJournal">Reserved for structural compatibility; the point deletion is always journaled outside replay.</param>
     /// <returns>
     /// A <see cref="Task"/> representing the asynchronous delete operation.

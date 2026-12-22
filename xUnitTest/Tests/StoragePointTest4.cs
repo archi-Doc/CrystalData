@@ -49,9 +49,9 @@ public partial class SptClass2 : IEquatableObject
         return $"Id={this.Id}, Count={this.Count}, Hash={this.Hash}";
     }
 
-    public bool ObjectEquals(object? otherClass)
+    public bool ObjectEquals(object? otherObject)
     {
-        if (otherClass is not SptClass2 other)
+        if (otherObject is not SptClass2 other)
         {
             return false;
         }

@@ -752,6 +752,42 @@ public class RsCoderObsolete : IDisposable
         }
     }
 
+#pragma warning disable SA1124 // Do not use regions
+    #region IDisposable Support
+#pragma warning restore SA1124 // Do not use regions
+
+    private bool disposed;
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        this.Dispose(true);
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>
+    /// Frees managed resources.
+    /// </summary>
+    /// <param name="disposing">true to free managed resources.</param>
+    protected virtual void Dispose(bool disposing)
+    {
+        if (this.disposed)
+        {
+            return;
+        }
+
+        if (disposing)
+        {
+            this.ReturnBuffers();
+            this.ReturnDecodeBuffer();
+            this.ReturnEncodeBuffer();
+        }
+
+        this.disposed = true;
+    }
+
+    #endregion
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsBitSet(uint bits, int index)
         => (uint)index < 32 && (bits & (1u << index)) != 0;
@@ -1059,42 +1095,6 @@ public class RsCoderObsolete : IDisposable
         ArrayPool<byte>.Shared.Return(this.rentDecodeBuffer);
         this.rentDecodeBuffer = null;
     }
-
-#pragma warning disable SA1124 // Do not use regions
-    #region IDisposable Support
-#pragma warning restore SA1124 // Do not use regions
-
-    private bool disposed;
-
-    /// <inheritdoc/>
-    public void Dispose()
-    {
-        this.Dispose(true);
-        GC.SuppressFinalize(this);
-    }
-
-    /// <summary>
-    /// Frees managed resources.
-    /// </summary>
-    /// <param name="disposing">true to free managed resources.</param>
-    protected virtual void Dispose(bool disposing)
-    {
-        if (this.disposed)
-        {
-            return;
-        }
-
-        if (disposing)
-        {
-            this.ReturnBuffers();
-            this.ReturnDecodeBuffer();
-            this.ReturnEncodeBuffer();
-        }
-
-        this.disposed = true;
-    }
-
-    #endregion
 }
 
 internal class GaloisFieldObsolete

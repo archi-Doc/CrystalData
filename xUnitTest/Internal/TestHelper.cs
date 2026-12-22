@@ -16,11 +16,8 @@ public static class TestHelper
         where TData : class, ITinyhandSerializable<TData>, ITinyhandReconstructable<TData>
     {
         var directory = $"Crystal[{RandomVault.Default.NextUInt32():x4}]";
-        StorageConfiguration storageConfiguration = addStorage ?
-            new SimpleStorageConfiguration(new LocalDirectoryConfiguration(Path.Combine(directory, "Storage")))
-            {
-                NumberOfHistoryFiles = DefaultNumberOfHistoryFiles,
-            }
+        StorageConfiguration storageConfiguration = addStorage
+            ? new SimpleStorageConfiguration(new LocalDirectoryConfiguration(Path.Combine(directory, "Storage"))) { NumberOfHistoryFiles = DefaultNumberOfHistoryFiles, }
             : EmptyStorageConfiguration.Default;
 
         var builder = new CrystalUnit.Builder();

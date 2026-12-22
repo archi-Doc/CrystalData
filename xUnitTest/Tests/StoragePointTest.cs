@@ -93,8 +93,8 @@ public sealed partial record StoragePointClass : IEquatableObject, IEquatable<St
     [Key(2)]
     public StoragePoint<string> StringStorage { get; set; } = new();
 
-    public bool ObjectEquals(object? other)
-        => this.Equals(other as StoragePointClass);
+    public bool ObjectEquals(object? otherObject)
+        => this.Equals(otherObject as StoragePointClass);
 
     public bool Equals(StoragePointClass? other)
     {

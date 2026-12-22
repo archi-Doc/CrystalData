@@ -103,12 +103,12 @@ public abstract class FilerBase : ReusableJobWorker<FilerWork>, IFiler
         return CrystalResult.Started;
     }
 
-    async Task<CrystalMemoryOwnerResult> IFiler.ReadAsync(string path, long offset, int length, TimeSpan timeToWait)
+    async Task<CrystalMemoryOwnerResult> IFiler.ReadAsync(string path, long offset, int length, TimeSpan timeout)
     {
         var job = this.Rent();
         job.Initialize(path, offset, length);
         await this.Add(job).ConfigureAwait(false);
-        if (!await this.WaitForJobAsync(job, timeToWait).ConfigureAwait(false))
+        if (!await this.WaitForJobAsync(job, timeout).ConfigureAwait(false))
         {
             return new(CrystalResult.Aborted); // Timeout
         }
@@ -119,7 +119,7 @@ public abstract class FilerBase : ReusableJobWorker<FilerWork>, IFiler
         return result;
     }
 
-    async Task<CrystalResult> IFiler.WriteAsync(string path, long offset, BytePool.RentedReadOnlyMemory dataToBeShared, TimeSpan timeToWait, bool truncate)
+    async Task<CrystalResult> IFiler.WriteAsync(string path, long offset, BytePool.RentedReadOnlyMemory dataToBeShared, TimeSpan timeout, bool truncate)
     {
         if (!((IFiler)this).SupportsPartialWrite && (offset != 0 || !truncate))
         {// Not supported
@@ -129,32 +129,32 @@ public abstract class FilerBase : ReusableJobWorker<FilerWork>, IFiler
         var job = this.Rent();
         job.Initialize(path, offset, dataToBeShared, truncate);
         await this.Add(job).ConfigureAwait(false);
-        return await this.WaitForResultAsync(job, timeToWait).ConfigureAwait(false);
+        return await this.WaitForResultAsync(job, timeout).ConfigureAwait(false);
     }
 
-    async Task<CrystalResult> IFiler.DeleteAsync(string path, TimeSpan timeToWait)
+    async Task<CrystalResult> IFiler.DeleteAsync(string path, TimeSpan timeout)
     {
         var job = this.Rent();
         job.Initialize(FilerWork.WorkType.Delete, path);
         await this.Add(job).ConfigureAwait(false);
-        return await this.WaitForResultAsync(job, timeToWait).ConfigureAwait(false);
+        return await this.WaitForResultAsync(job, timeout).ConfigureAwait(false);
     }
 
-    async Task<CrystalResult> IFiler.DeleteDirectoryAsync(string path, bool recursive, TimeSpan timeToWait)
+    async Task<CrystalResult> IFiler.DeleteDirectoryAsync(string path, bool recursive, TimeSpan timeout)
     {
         var workType = recursive ? FilerWork.WorkType.DeleteDirectory : FilerWork.WorkType.DeleteEmptyDirectory;
         var job = this.Rent();
         job.Initialize(workType, path);
         await this.Add(job).ConfigureAwait(false);
-        return await this.WaitForResultAsync(job, timeToWait).ConfigureAwait(false);
+        return await this.WaitForResultAsync(job, timeout).ConfigureAwait(false);
     }
 
-    async Task<List<PathInformation>> IFiler.ListAsync(string path, TimeSpan timeToWait)
+    async Task<List<PathInformation>> IFiler.ListAsync(string path, TimeSpan timeout)
     {
         var job = this.Rent();
         job.Initialize(FilerWork.WorkType.List, path);
         await this.Add(job).ConfigureAwait(false);
-        if (!await this.WaitForJobAsync(job, timeToWait).ConfigureAwait(false))
+        if (!await this.WaitForJobAsync(job, timeout).ConfigureAwait(false))
         {
             return new();
         }

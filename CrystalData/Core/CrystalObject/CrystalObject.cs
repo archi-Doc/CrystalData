@@ -114,10 +114,7 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
     public ulong LeadingJournalPosition
     {
         get => this.leadingJournalPosition;
-        set
-        {
-            this.leadingJournalPosition = Arc.BaseHelper.CircularMax(this.leadingJournalPosition, value);
-        }
+        set => this.leadingJournalPosition = Arc.BaseHelper.CircularMax(this.leadingJournalPosition, value);
     }
 
     IStructuralRoot? IStructuralObject.StructuralRoot { get; set; }
@@ -149,8 +146,9 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
         using var loadScope = this.loadSemaphore.EnterScope();
         using (this.semaphore.EnterScope())
         {// A crystal registered as a singleton stays a singleton (e.g. configurations loaded from a file do not have the flag).
-            this.originalCrystalConfiguration = this.originalCrystalConfiguration.IsSingleton && !configuration.IsSingleton ?
-                configuration with { IsSingleton = true, } : configuration;
+            this.originalCrystalConfiguration = this.originalCrystalConfiguration.IsSingleton && !configuration.IsSingleton
+                ? configuration with { IsSingleton = true, }
+                : configuration;
             this.PrepareCrystalConfiguration();
             this.requiresSave = this.data is not null;
             this.crystalFiler = null;
@@ -622,11 +620,11 @@ Exit:
 
     #region Structural
 
-    bool IStructuralRoot.TryGetJournalWriter(JournalType recordType, out TinyhandWriter writer)
+    bool IStructuralRoot.TryGetJournalWriter(JournalType journalType, out TinyhandWriter writer)
     {
         if (this.CrystalControl.Journal is { } journal)
         {
-            journal.GetWriter(recordType, out writer);
+            journal.GetWriter(journalType, out writer);
 
             writer.WriteLocatorRecord();
             writer.Write(this.waypoint.Plane);
