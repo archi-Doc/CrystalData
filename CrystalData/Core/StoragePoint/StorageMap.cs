@@ -198,9 +198,9 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
         }
     }
 
-    bool IEquatableObject.ObjectEquals(object? other)
+    bool IEquatableObject.ObjectEquals(object? otherObject)
     {
-        if (other is not StorageMap map)
+        if (otherObject is not StorageMap map)
         {
             return false;
         }

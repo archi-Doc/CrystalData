@@ -434,12 +434,12 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
 
     #region IStructuralRoot
 
-    bool IStructuralRoot.TryGetJournalWriter(JournalType recordType, out TinyhandWriter writer)
+    bool IStructuralRoot.TryGetJournalWriter(JournalType journalType, out TinyhandWriter writer)
     {
         if (this.storageMap.CrystalControl?.Journal is { } journal &&
             this.storageMap.CrystalObject is { } crystalObject)
         {
-            journal.GetWriter(recordType, out writer);
+            journal.GetWriter(journalType, out writer);
 
             writer.WriteLocatorRecord();
             writer.Write(crystalObject.Plane);

@@ -35,6 +35,12 @@ public partial class SimpleJournal : IJournal
 
     public DirectoryConfiguration? BackupConfiguration { get; private set; }
 
+    Type IPersistable.DataType => typeof(SimpleJournal);
+
+    int IJournal.MaxRecordLength => Math.Min(this.SimpleJournalConfiguration.MaxRecordLength, RecordBufferLength);
+
+    internal ILogger logger { get; private set; }
+
     private readonly SemaphoreLock storeLock = new();
     private CrystalControl crystalControl;
     private bool prepared;
@@ -55,8 +61,6 @@ public partial class SimpleJournal : IJournal
     private Book.GoshujinClass books = new();
     private int memoryUsage;
     private ulong incompleteSize;
-
-    internal ILogger logger { get; private set; }
 
     #endregion
 
@@ -115,8 +119,6 @@ public partial class SimpleJournal : IJournal
         this.prepared = true;
         return CrystalResult.Success;
     }
-
-    int IJournal.MaxRecordLength => Math.Min(this.SimpleJournalConfiguration.MaxRecordLength, RecordBufferLength);
 
     void IJournal.GetWriter(JournalType recordType, out TinyhandWriter writer)
     {
@@ -187,8 +189,6 @@ public partial class SimpleJournal : IJournal
 
     Task<CrystalResult> IPersistable.StoreData(StoreMode storeMode, CancellationToken cancellationToken)
         => this.StoreJournalAsync(true, storeMode, cancellationToken);
-
-    Type IPersistable.DataType => typeof(SimpleJournal);
 
     async Task IJournal.Terminate()
     {

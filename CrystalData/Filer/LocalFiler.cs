@@ -26,6 +26,54 @@ public class LocalFiler : FilerBase, IFiler
         return AddStorageResult.Success;
     }
 
+    async Task<CrystalResult> IFiler.PrepareAndCheck(PrepareParam param, PathConfiguration configuration)
+    {
+        this.CrystalControl = param.CrystalControl;
+        if (this.CrystalControl.Options.EnableFilerLogger)
+        {
+            this.logger ??= this.CrystalControl.LogUnit.RootLogService.GetLogger<LocalFiler>();
+        }
+
+        var directoryPath = Path.GetDirectoryName(PathHelper.GetRootedFile(this.CrystalControl.Options.DataDirectory, configuration.Path));
+        if (directoryPath is null)
+        {
+            return CrystalResult.NoAccess;
+        }
+
+        if (!this.checkedPath.TryGetValue(directoryPath, out var accessible))
+        {
+            try
+            {
+                Directory.CreateDirectory(directoryPath);
+                accessible = StorageHelper.IsDirectoryWritable(directoryPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return CrystalResult.NoAccess;
+            }
+
+            if (accessible)
+            {
+                this.checkedPath.TryAdd(directoryPath, true);
+            }
+
+            if (!accessible)
+            {
+                this.logger?.GetWriter(LogLevel.Fatal)?.Write(CrystalDataHashed.LocalFiler.FailedToAccess, directoryPath);
+            }
+        }
+
+        if (!accessible)
+        {
+            return CrystalResult.NoAccess;
+        }
+
+        return CrystalResult.Success;
+    }
+
+    public override string ToString()
+        => $"LocalFiler";
+
     protected override async Task ProcessJobAsync(FilerWork work, CancellationToken cancellationToken)
     {
         var worker = (LocalFiler)this;
@@ -257,54 +305,6 @@ TryWrite:
     private ConcurrentDictionary<string, bool> checkedPath = new();
 
     #endregion
-
-    async Task<CrystalResult> IFiler.PrepareAndCheck(PrepareParam param, PathConfiguration configuration)
-    {
-        this.CrystalControl = param.CrystalControl;
-        if (this.CrystalControl.Options.EnableFilerLogger)
-        {
-            this.logger ??= this.CrystalControl.LogUnit.RootLogService.GetLogger<LocalFiler>();
-        }
-
-        var directoryPath = Path.GetDirectoryName(PathHelper.GetRootedFile(this.CrystalControl.Options.DataDirectory, configuration.Path));
-        if (directoryPath is null)
-        {
-            return CrystalResult.NoAccess;
-        }
-
-        if (!this.checkedPath.TryGetValue(directoryPath, out var accessible))
-        {
-            try
-            {
-                Directory.CreateDirectory(directoryPath);
-                accessible = StorageHelper.IsDirectoryWritable(directoryPath);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                return CrystalResult.NoAccess;
-            }
-
-            if (accessible)
-            {
-                this.checkedPath.TryAdd(directoryPath, true);
-            }
-
-            if (!accessible)
-            {
-                this.logger?.GetWriter(LogLevel.Fatal)?.Write(CrystalDataHashed.LocalFiler.FailedToAccess, directoryPath);
-            }
-        }
-
-        if (!accessible)
-        {
-            return CrystalResult.NoAccess;
-        }
-
-        return CrystalResult.Success;
-    }
-
-    public override string ToString()
-        => $"LocalFiler";
 
     protected override string GetQueuePath(string path)
         => Path.GetFullPath(CrystalControl.GetRootedFile(this.CrystalControl, path));
