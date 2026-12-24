@@ -2,6 +2,7 @@
 
 #pragma warning disable SA1202
 
+using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using Arc;
 using CrystalData.Internal;
@@ -50,6 +51,11 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
     public StorageControl StorageControl { get; private set; }
 
     internal CrystalObjectBase? CrystalObject { get; set; }
+
+    /// <summary>
+    /// Gets the object that protects the data moved to this map, or <see langword="null"/> if there is no storage.
+    /// </summary>
+    internal StorageMigration? Migration { get; private set; }
 
     private bool enabledStorageMap;
 
@@ -309,6 +315,42 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
     }
 
     /// <summary>
+    /// Gets the position that is saved with a storage file. Obtain it before the data is serialized, so that later changes are replayed on the file.
+    /// </summary>
+    /// <returns>The current journal position, or a fixed valid position if there is no journal.</returns>
+    internal ulong GetJournalPosition()
+        => this.Journal is { } journal ? journal.GetCurrentPosition() : Waypoint.ValidJournalPosition;
+
+    /// <summary>
+    /// Gets a writer for a record of a storage object.
+    /// </summary>
+    /// <param name="pointId">The identifier of the object.</param>
+    /// <param name="journalType">The type of the record.</param>
+    /// <param name="journal">When this method returns <see langword="true"/>, the journal to which the record is added.</param>
+    /// <param name="writer">When this method returns <see langword="true"/>, the writer, which contains the locators of the map and the object.</param>
+    /// <returns><see langword="true"/> if there is a journal.</returns>
+    internal bool TryGetJournalWriter(ulong pointId, JournalType journalType, [NotNullWhen(true)] out IJournal? journal, out TinyhandWriter writer)
+    {
+        journal = this.CrystalControl?.Journal;
+        if (journal is not null &&
+            this.CrystalObject is { } crystalObject)
+        {
+            journal.GetWriter(journalType, out writer);
+
+            writer.WriteLocatorRecord();
+            writer.Write(crystalObject.Plane);
+            writer.WriteLocatorRecord();
+            writer.Write(pointId);
+            return true;
+        }
+        else
+        {
+            writer = default;
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Adds the map to the save queue if its changes are not recorded in the journal.
     /// </summary>
     internal void AddToSaveQueue()
@@ -326,6 +368,7 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
         this.Journal = this.CrystalControl?.Journal;
         this.Storage = storage;
         this.CrystalObject = crystalObject;
+        this.Migration = new(this);
         this.enabledStorageMap = true;
         storageControl.AddStorageMap(this);
     }

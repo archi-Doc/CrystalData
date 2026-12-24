@@ -500,7 +500,9 @@ context.AddCrystal<Document>(new CrystalConfiguration(new LocalFileConfiguration
 });
 ```
 
-Several crystals can use the same storage directory. Use the same settings for it in all of them. Without a `StorageConfiguration`, the data is saved as part of the crystal, and is moved to its own file when a storage is configured later. In this case, call `await control.Store()` directly after the first start: if the application crashes while the data is being moved in the background, it can be lost.
+Several crystals can use the same storage directory. Use the same settings for it in all of them. Without a `StorageConfiguration`, the data is saved as part of the crystal.
+
+You can add a `StorageConfiguration` to a crystal that already has data. At the next start, the data of each point is moved to its own file when it is accessed, or when the crystal is saved. The previous snapshot of the crystal is kept until the moved data has been saved, so a crash does not lose it.
 
 ### Reading and changing
 

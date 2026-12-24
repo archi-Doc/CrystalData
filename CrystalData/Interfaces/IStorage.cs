@@ -109,6 +109,14 @@ public interface IStorage : IPersistable
     }
 
     /// <summary>
+    /// Adds a new file to the index. The data is written later by <see cref="PutAsync(ref ulong, BytePool.RentedReadOnlyMemory)"/>.
+    /// </summary>
+    /// <param name="size">The size of the data in bytes.</param>
+    /// <returns>The file identifier, or 0 if the storage is not available.</returns>
+    internal ulong ReserveFile(int size)
+        => 0;
+
+    /// <summary>
     /// Deletes a file that is not referenced by the storage map in memory. The deletion is postponed while the persisted metadata may refer to the file.
     /// </summary>
     /// <param name="fileId">The file identifier.</param>

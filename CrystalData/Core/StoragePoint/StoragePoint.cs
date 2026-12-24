@@ -388,12 +388,16 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
                 if (storageMap.IsEnabled)
                 {// Assign a new PointId and move it to the appropriate StorageMap.
                     var entered = storageObject.TryEnter(); // The data can be moved while it is locked (e.g. an object is added to a crystal in the scope).
-                    v.MoveToStorageMap(storageObject, storageMap);
+                    v.MoveToStorageMap(storageObject, storageMap, entered);
                     if (entered)
                     {
                         storageObject.Exit();
                     }
                 }
+            }
+            else if (!storageObject.IsRestorable && storageObject.IsStoredInParent && !ReplayScope.IsActive)
+            {// Another thread is moving the data, or its file could not be written.
+                storageObject.RecordInlineData(false);
             }
 
             storageObject.SerializeStoragePoint(ref writer, options);
@@ -417,7 +421,7 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
         }
         else
         {
-            v.SetInlineData(TinyhandSerializer.Deserialize<TData>(ref reader, options) ?? TinyhandSerializer.Reconstruct<TData>(options));
+            v.SetInlineData(TinyhandSerializer.Deserialize<TData>(ref reader, options) ?? TinyhandSerializer.Reconstruct<TData>(options), true);
         }
     }
 
@@ -436,7 +440,7 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
         var obj = new StoragePoint<TData>();
         if (v.storageObject is { IsEnabled: false, HasData: true, } storageObject)
         {// The point holds the only copy of the data.
-            obj.SetInlineData(TinyhandSerializer.Clone(storageObject.GetData<TData>(), options)!);
+            obj.SetInlineData(TinyhandSerializer.Clone(storageObject.GetData<TData>(), options)!, storageObject.IsStoredInParent);
         }
         else
         {
@@ -486,7 +490,7 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
                 {// If the data is in use, it is moved at the next access or when the parent is saved.
                     try
                     {
-                        this.MoveToStorageMap(storageObject, storageMap);
+                        this.MoveToStorageMap(storageObject, storageMap, true);
                         this.TryRecordPointId(storageObject);
                         ((IStructuralObject)this).StructuralRoot?.AddToSaveQueue();
                     }
@@ -533,11 +537,16 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
         return storageObject;
     }
 
-    private void SetInlineData(TData data)
+    private void SetInlineData(TData data, bool isStoredInParent)
     {// The data is stored in the parent until it is moved to a storage map.
         var storageObject = CreateDisabledStorageObject();
         storageObject.Set(data);
         storageObject.SetOwner(this);
+        if (isStoredInParent)
+        {
+            storageObject.SetStoredInParent();
+        }
+
         this.pointId = 0;
         this.storageObject = storageObject;
     }
@@ -545,11 +554,16 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     /// <summary>
     /// Moves the data stored in the parent to the storage map, so that it is saved independently and its changes are recorded.
     /// </summary>
-    private void MoveToStorageMap(StorageObject storageObject, StorageMap storageMap)
+    private void MoveToStorageMap(StorageObject storageObject, StorageMap storageMap, bool isLocked)
     {
         StorageObject? reference = storageObject;
-        storageMap.StorageControl.GetOrCreate<TData>(ref this.pointId, ref reference, storageMap);
-        storageObject.RecordInlineData();
+        var file = isLocked ? default : storageObject.CreateFirstFile(storageMap);
+        if (!storageMap.StorageControl.GetOrCreate<TData>(ref this.pointId, ref reference, storageMap, file) && file is not null)
+        {// Another thread has moved the data.
+            storageMap.Migration!.DiscardFile(file);
+        }
+
+        storageObject.RecordInlineData(isLocked);
         this.isPointIdUnrecorded = true;
     }
 

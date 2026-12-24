@@ -36,7 +36,8 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
 
     internal DataControlState dataControlState; // Lock:StorageControl
     internal byte protectionState;
-    private bool isInlineDataUnrecorded; // Lock:this
+    private bool isStoredInParent; // Whether the parent was loaded or serialized with the data, so that its file can contain the only copy.
+    private bool isUnrestorable; // Volatile, Lock:StorageControl (write) Whether the data was moved from the parent, but is neither recorded in the journal nor written to a storage file.
     private bool isReleaseSuspended; // Lock:this
 
     [Key(0)]
@@ -128,7 +129,12 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
     /// <summary>
     /// Gets a value indicating whether the data can be restored from the journal or the storage file, if it was moved from the parent.
     /// </summary>
-    internal bool IsRestorable => !this.isInlineDataUnrecorded || this.storageId0.IsValid;
+    internal bool IsRestorable => !Volatile.Read(ref this.isUnrestorable);
+
+    /// <summary>
+    /// Gets a value indicating whether the file of the parent can contain the only copy of the data. In this case, the parent must not be saved before the data can be restored without it.
+    /// </summary>
+    internal bool IsStoredInParent => this.isStoredInParent;
 
     /// <summary>
     /// Gets the journal position of the first change that is not reflected in the latest storage file, or 0 if there is none.
@@ -161,8 +167,46 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
     {// Lock:StorageControl
         this.pointId = pointId;
         this.typeIdentifier = typeIdentifier;
-        this.storageMap = storageMap;
+        if (storageMap.IsEnabled && this.data is not null && !this.storageId0.IsValid)
+        {// The data is moved from the parent.
+            Volatile.Write(ref this.isUnrestorable, true); // Before the object is enabled, since it can be used by other threads.
+        }
+
+        Volatile.Write(ref this.storageMap, storageMap);
         Volatile.Write(ref this.owner, default);
+    }
+
+    /// <summary>
+    /// Marks the object whose data was stored in the parent, so that the previous file of the parent is kept until the data can be restored without it.
+    /// </summary>
+    internal void SetStoredInParent()
+        => this.isStoredInParent = true;
+
+    /// <summary>
+    /// Removes the reference to the latest storage file, so that the previous one is used. The caller must hold the StorageControl lock.
+    /// </summary>
+    /// <returns>The identifier of the removed file, or 0 if there was none.</returns>
+    internal ulong RemoveLatestStorage()
+    {
+        var fileId = this.storageId0.FileId;
+        this.storageId0 = this.storageId1;
+        this.storageId1 = this.storageId2;
+        this.storageId2 = default;
+        return fileId;
+    }
+
+    /// <summary>
+    /// Updates whether the moved data can be restored without the parent. The caller must hold the StorageControl lock.
+    /// </summary>
+    /// <param name="isRestorable">Whether the data is recorded in the journal, or the object refers to a storage file.</param>
+    internal void SetRestorable(bool isRestorable)
+    {
+        if (isRestorable && this.isUnrestorable && this.isStoredInParent)
+        {
+            this.storageMap.Migration?.ReportMove();
+        }
+
+        Volatile.Write(ref this.isUnrestorable, !isRestorable);
     }
 
     /// <summary>
@@ -226,6 +270,7 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
 
         if (!this.IsEnabled && this.data is not null)
         {// Storage disabled
+            this.isStoredInParent = true;
             TinyhandTypeIdentifier.TrySerialize(ref writer, this.typeIdentifier, this.data, options);
         }
         else
@@ -584,37 +629,36 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
     }
 
     private bool TryGetJournalWriter(JournalType journalType, [NotNullWhen(true)] out IJournal? journal, out TinyhandWriter writer)
-    {
-        journal = this.storageMap.CrystalControl?.Journal;
-        if (journal is not null &&
-            this.storageMap.CrystalObject is { } crystalObject)
-        {
-            journal.GetWriter(journalType, out writer);
-
-            writer.WriteLocatorRecord();
-            writer.Write(crystalObject.Plane);
-            writer.WriteLocatorRecord();
-            writer.Write(this.pointId);
-            return true;
-        }
-        else
-        {
-            writer = default;
-            return false;
-        }
-    }
+        => this.storageMap.TryGetJournalWriter(this.pointId, journalType, out journal, out writer);
 
     /// <summary>
     /// Records the latest storage file. The caller must hold the StorageControl lock, so that the map is not saved in between.
     /// </summary>
     internal void AddStorageJournal()
+        => this.AddStorageJournal(this.storageMap, this.pointId);
+
+    private void AddStorageJournal(StorageMap storageMap, ulong pointId)
     {
-        if (this.TryGetJournalWriter(JournalType.Record, out var journal, out var writer))
+        if (storageMap.TryGetJournalWriter(pointId, JournalType.Record, out var journal, out var writer))
         {
             writer.Write(JournalRecordType.AddCustom);
             TinyhandSerializer.SerializeObject(ref writer, this.storageId0);
             journal.Add(ref writer);
         }
+    }
+
+    /// <summary>
+    /// Sets the first storage file of an object that has not been moved to the map yet. The caller must hold the StorageControl lock.
+    /// </summary>
+    /// <param name="pointId">The new identifier of the object.</param>
+    /// <param name="storageMap">The map to which the object is moved.</param>
+    /// <param name="file">The file returned by <see cref="CreateFirstFile(StorageMap)"/>.</param>
+    internal void SetFirstFile(ulong pointId, StorageMap storageMap, StorageMigration.MovedFile file)
+    {
+        this.storageId0 = file.StorageId;
+        this.AddStorageJournal(storageMap, pointId);
+        storageMap.Migration!.AddFile(file, this);
+        storageMap.Migration.ReportMove();
     }
 
     /// <summary>
@@ -797,7 +841,7 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
         else
         {
             // await this.EnterAsync().ConfigureAwait(false);
-            var cancellationToken = storeMode == StoreMode.StoreOnly && StoreContext.Current is { } context ? context.CancellationToken : default; // After a canceled release, some collections would not accept new writers.
+            var cancellationToken = StoreContext.GetCancellationToken(storeMode);
             if (!await this.EnterAsync(cancellationToken).ConfigureAwait(false))
             {
                 throw new OperationCanceledException(cancellationToken);
@@ -890,7 +934,8 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
     {
         // The journal position is obtained before serialization (as CrystalObject does), so that records added during the store are replayed.
         var recordState = Volatile.Read(ref this.recordState);
-        var currentPosition = this.storageMap.Journal is null ? Waypoint.ValidJournalPosition : this.storageMap.Journal.GetCurrentPosition();
+        var currentPosition = this.storageMap.GetJournalPosition();
+        var numberOfFailures = this.storageMap.Migration!.NumberOfFailures;
 
         // Serialize and get hash.
         (_, var rentMemory) = TinyhandTypeIdentifier.TrySerializeRentMemory(this.typeIdentifier, dataCopy);
@@ -907,6 +952,13 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
             {
                 return (false, recordState);
             }
+        }
+
+        // The files of this object can be the only copies of data that is moved from it. Its own first file may also be unfinished, and must be written before the data is released.
+        var migrationResult = await this.storageMap.Migration.WaitForFiles(numberOfFailures, StoreContext.GetCancellationToken(storeMode)).ConfigureAwait(false);
+        if (migrationResult.IsFailure())
+        {
+            throw new IOException($"Failed to store storage point {this.pointId}: {migrationResult}.");
         }
 
         var dataSize = rentMemory.Span.Length;
@@ -1395,19 +1447,57 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
     }
 
     /// <summary>
-    /// Records the data that was set before the object was moved to an enabled map, and adds it to the save queue.
+    /// Records the data that was moved from the parent to an enabled map, and adds it to the save queue.<br/>
+    /// If the file of the parent can contain the only copy, data that cannot be recorded is written to a storage file immediately. <see cref="StorageMigration"/> waits for it before the parent is saved.
     /// </summary>
-    internal void RecordInlineData()
-    {// Lock:this
+    /// <param name="isLocked">Whether the caller holds the lock of this object. Otherwise, the data can be changed at the same time by the user who has locked it.</param>
+    internal void RecordInlineData(bool isLocked)
+    {
         if (this.data is not { } inlineData)
         {
             return;
         }
 
+        if (!this.IsRestorable)
+        {
+            var recordState = Volatile.Read(ref this.recordState);
+            var journalPosition = this.storageMap.GetJournalPosition();
+            var (_, rentMemory) = TinyhandTypeIdentifier.TrySerializeRentMemory(this.TypeIdentifier, inlineData);
+            this.storageControl.SetStorageSize(this, rentMemory.Length);
+            if ((isLocked || !this.isStoredInParent) && this.RecordData(rentMemory.Span))
+            {
+                this.storageControl.CompleteMove(this);
+            }
+            else if (this.isStoredInParent && this.storageMap.Migration!.CreateFile(rentMemory, journalPosition) is { } file)
+            {
+                this.storageControl.CompleteStore(this, file.StorageId, recordState, journalPosition, file);
+            }
+
+            rentMemory.Return();
+        }
+
+        this.storageControl.UpdateLink(this);
+        this.storageControl.AddToSaveQueue(this); // The data can have been changed in the meantime.
+    }
+
+    /// <summary>
+    /// Creates the first file of data that is moved to an enabled map while it is locked by a user, who can change it at the same time.<br/>
+    /// Changes are recorded as soon as the object is enabled, and can only be replayed if the location of the file has been recorded before.
+    /// </summary>
+    /// <param name="storageMap">The map to which the data is moved.</param>
+    /// <returns>The file, or <see langword="null"/> if the parent does not contain the only copy, or the data could not be serialized.</returns>
+    internal StorageMigration.MovedFile? CreateFirstFile(StorageMap storageMap)
+    {
+        if (!this.isStoredInParent || this.data is not { } inlineData)
+        {
+            return default;
+        }
+
+        var journalPosition = storageMap.GetJournalPosition();
         var (_, rentMemory) = TinyhandTypeIdentifier.TrySerializeRentMemory(this.TypeIdentifier, inlineData);
-        this.storageControl.SetStorageSize(this, rentMemory.Length);
-        this.isInlineDataUnrecorded = !this.RecordData(rentMemory.Span);
+        var file = storageMap.Migration!.CreateFile(rentMemory, journalPosition);
         rentMemory.Return();
+        return file;
     }
 
     private bool RecordData(ReadOnlySpan<byte> span)

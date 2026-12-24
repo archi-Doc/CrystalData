@@ -25,7 +25,7 @@ internal sealed class RecoveryScope : IAsyncDisposable
 
     public bool HasBackup { get; init; }
 
-    public bool HasStorage { get; init; } = true;
+    public bool HasStorage { get; set; } = true;
 
     public int NumberOfHistoryFiles { get; set; } = 1;
 

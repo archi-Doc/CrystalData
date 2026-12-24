@@ -1767,6 +1767,7 @@ public partial class CrystalControl
         goshujin.Add(new(this.StorageControl)); // StorageControl
 
         // First, persist Crystals and StorageControl.
+        this.StorageControl.BeginStoring();
         var concurrentUnload = Math.Clamp(this.Options.MaxConcurrentUnloads, 1, crystals.Length + 1);
         var releaseTasks = new Task[concurrentUnload];
         for (var i = 0; i < concurrentUnload; i++)
@@ -1777,9 +1778,17 @@ public partial class CrystalControl
         try
         {
             await Task.WhenAll(releaseTasks).ConfigureAwait(false);
+            var movedObjects = this.StorageControl.EndStoring();
+            if (movedObjects.Count > 0)
+            {// The data was stored in the crystals, and may have been moved after the other storage objects were saved.
+                await (storeMode == StoreMode.StoreOnly
+                    ? this.StorageControl.StoreObjects(movedObjects, cancellationToken)
+                    : this.StorageControl.ReleaseObjects(cancellationToken)).ConfigureAwait(false);
+            }
         }
         catch
         {// The storage files that have already been written can only be found with the metadata, so it is saved even if the operation was canceled.
+            this.StorageControl.EndStoring();
             try
             {
                 StoreContext.Current = default;
