@@ -12,10 +12,12 @@ public readonly struct PathInformation
     /// </summary>
     /// <param name="file">The path of the file.</param>
     /// <param name="length">The size of the file in bytes.</param>
-    public PathInformation(string file, long length)
+    /// <param name="lastWriteTime">The time (UTC) when the file was written, or the default value if it is unknown.</param>
+    public PathInformation(string file, long length, DateTime lastWriteTime = default)
     {// File
         this.Path = file;
         this.Length = length;
+        this.LastWriteTime = lastWriteTime;
     }
 
     /// <summary>
@@ -37,6 +39,11 @@ public readonly struct PathInformation
     /// The size of the file in bytes, or -1 for a directory.
     /// </summary>
     public readonly long Length;
+
+    /// <summary>
+    /// The time (UTC) when the file was written, or the default value for a directory.
+    /// </summary>
+    public readonly DateTime LastWriteTime;
 
     /// <summary>
     /// Gets a value indicating whether this is a file.

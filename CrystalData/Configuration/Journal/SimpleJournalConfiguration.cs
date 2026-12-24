@@ -77,7 +77,7 @@ public partial record SimpleJournalConfiguration : JournalConfiguration
     /// </summary>
     /// <remarks>
     /// The oldest files are deleted, but only after all changes in them have been saved in snapshots and storage files. If necessary, data is saved earlier than usual. To keep all files, use <see cref="int.MaxValue"/>.<br/>
-    /// The journal can exceed this size while data cannot be saved, for example because a storage point stays locked, and after a crash, until all crystals with journaled changes have been loaded. A warning is logged if the journal becomes twice as large.<br/>
+    /// The journal can exceed this size while data cannot be saved, for example because a storage point stays locked after a change, and after a crash, until all crystals with journaled changes have been loaded. A warning is logged if the journal becomes twice as large.<br/>
     /// A damaged snapshot can be rebuilt from an older one only if the journal still contains all changes since then.
     /// </remarks>
     [MemberNameAsKey]

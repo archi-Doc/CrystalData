@@ -23,32 +23,6 @@ public enum YesOrNo
     No,
 }
 
-/// <summary>
-/// The answer to a question that can be asked repeatedly.
-/// </summary>
-public enum YesOrNoOrYesToAll
-{
-    /// <summary>
-    /// There is no answer, for example because the input has ended.
-    /// </summary>
-    Invalid,
-
-    /// <summary>
-    /// Yes.
-    /// </summary>
-    Yes,
-
-    /// <summary>
-    /// No.
-    /// </summary>
-    No,
-
-    /// <summary>
-    /// Yes, also to all following questions.
-    /// </summary>
-    YesToAll,
-}
-
 internal static class UserInterfaceHelper
 {
     public static AbortOrContinue ToAbortOrContinue(this YesOrNo yesOrNo)

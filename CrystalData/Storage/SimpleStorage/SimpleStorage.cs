@@ -3,6 +3,7 @@
 using System.Runtime.CompilerServices;
 using Arc;
 using CrystalData.Filer;
+using CrystalData.Journal;
 
 #pragma warning disable SA1124 // Do not use regions
 #pragma warning disable SA1204
@@ -50,6 +51,13 @@ internal partial class SimpleStorage : IStorage
     public long StorageUsage => this.storageData is { } storageData ? storageData.StorageUsage : 0;
 
     Type IPersistable.DataType => typeof(SimpleStorage);
+
+    /// <summary>
+    /// Gets a value indicating whether the metadata includes the changes in the journal.
+    /// </summary>
+    internal bool IsReplayed
+        => this.storageCrystal is not ICrystalInternal { ReplayResult: not CrystalResult.Success, } &&
+        this.mapCrystal is not ICrystalInternal { ReplayResult: not CrystalResult.Success, };
 
     private SimpleStorageData? storageData => this.storageCrystal?.Data;
 
@@ -119,6 +127,8 @@ internal partial class SimpleStorage : IStorage
                 NumberOfHistoryFiles = storageConfiguration.NumberOfHistoryFiles + 1, // DefaultNumberOfHistoryFiles,
                 RequiredForLoading = true,
             });
+
+            ((CrystalObjectBase)this.storageCrystal).DataLossHandler = this.KeepUnlistedFiles;
         }
 
         result = await this.storageCrystal.PrepareAndLoad(param.UseQuery).ConfigureAwait(false);
@@ -141,6 +151,7 @@ internal partial class SimpleStorage : IStorage
             });
 
             ((ICrystalInternal)this.mapCrystal).SetStorage(this);
+            ((CrystalObjectBase)this.mapCrystal).DataLossHandler = this.KeepUnlistedFiles;
         }
 
         result = await this.mapCrystal.PrepareAndLoad(param.UseQuery).ConfigureAwait(false);
@@ -153,6 +164,16 @@ internal partial class SimpleStorage : IStorage
         this.storageMap.Enable(this.crystalControl.StorageControl, (CrystalObjectBase)this.mapCrystal, this);
         this.crystalControl.AddReplayTarget((ICrystalInternal)this.storageCrystal, this.storageCrystal.Data);
         this.crystalControl.AddReplayTarget((ICrystalInternal)this.mapCrystal, this.storageMap);
+        if (!this.crystalControl.CrystalSupplement.IsRip)
+        {
+            if (this.crystalControl.Journal is SimpleJournal { HasNoBooks: true, })
+            {// The changes after the metadata was saved have been lost. If only some files of the journal have been lost, this is found when it is applied.
+                await this.KeepUnlistedFiles().ConfigureAwait(false);
+            }
+
+            this.crystalControl.AddStorageToClean(this);
+        }
+
         this.prepared = true;
         return CrystalResult.Success;
     }
@@ -164,7 +185,11 @@ internal partial class SimpleStorage : IStorage
             return CrystalResult.NotPrepared;
         }
 
-        await this.crystalControl.ReplayLoadedCrystals().ConfigureAwait(false); // The metadata must be up-to-date before it is saved.
+        if ((await this.ReplayMetadata().ConfigureAwait(false)).IsFailure())
+        {// The metadata must be up-to-date before it is saved. The changes are still in the journal.
+            return CrystalResult.NotPrepared;
+        }
+
         if (this.storageCrystal is not null)
         {
             var result = await this.storageCrystal.StoreData(StoreMode.StoreOnly, cancellationToken).ConfigureAwait(false);
@@ -331,6 +356,7 @@ internal partial class SimpleStorage : IStorage
             return CrystalResult.NotPrepared;
         }
 
+        this.keepsUnlistedFiles = true; // The directory is no longer examined.
         using (this.obsoleteLock.EnterScope())
         {
             this.obsoleteFiles.Clear();
@@ -378,9 +404,9 @@ internal partial class SimpleStorage : IStorage
             return;
         }
 
-        this.storageData.Remove(file);
         using (this.obsoleteLock.EnterScope())
-        {
+        {// The file is always in the index or in the queue, so that it is not regarded as unlisted.
+            this.storageData.Remove(file);
             if (this.crystalControl.Journal is { } journal)
             {// The file is necessary until the record of the file that replaces it has been saved.
                 this.obsoleteFiles.Enqueue((file, journal.GetCurrentPosition()));
@@ -395,6 +421,9 @@ internal partial class SimpleStorage : IStorage
 
         this.DeleteFile(this.mainFiler, file);
     }
+
+    Task IStorage.KeepUnlistedFiles()
+        => this.KeepUnlistedFiles();
 
     void IStorage.DeleteObsoleteFiles(ulong journalPosition)
     {
@@ -483,7 +512,26 @@ internal partial class SimpleStorage : IStorage
 
     #endregion
 
+    /// <summary>
+    /// Applies the journal to the metadata if this has not been done.
+    /// </summary>
+    /// <returns><see cref="CrystalResult.Success"/>, or the reason why the journal cannot be read.</returns>
+    internal async Task<CrystalResult> ReplayMetadata()
+    {
+        if (this.storageCrystal is not ICrystalInternal storageCrystal ||
+            this.mapCrystal is not ICrystalInternal mapCrystal)
+        {
+            return CrystalResult.Success;
+        }
+
+        var result = await this.crystalControl.ReplayLoadedCrystal(storageCrystal).ConfigureAwait(false);
+        return result.IsSuccess() ? await this.crystalControl.ReplayLoadedCrystal(mapCrystal).ConfigureAwait(false) : result;
+    }
+
     #region Helper
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static uint FileIdToFile(ulong fileId) => (uint)(fileId >> 32);
 
     private static async Task<CrystalResult> CompleteOperations(Task<CrystalResult> main, Task<CrystalResult> backup)
     {
@@ -512,9 +560,6 @@ internal partial class SimpleStorage : IStorage
 
         return result;
     }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint FileIdToFile(ulong fileId) => (uint)(fileId >> 32);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ulong FileToFileId(uint file) => (ulong)file << 32;

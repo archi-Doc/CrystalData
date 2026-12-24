@@ -64,10 +64,10 @@ public partial class CrystalControl
                 }
 
                 if (unloadedObjects is not null)
-                {// Load them without the lock, since the objects may be locked by users.
+                {// Load them without the lock of the control. Objects that are locked by users are not waited for.
                     foreach (var x in unloadedObjects)
                     {
-                        await x.CompleteReplay().ConfigureAwait(false);
+                        await x.CompleteReplay(false).ConfigureAwait(false);
                     }
                 }
             }

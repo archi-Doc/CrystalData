@@ -101,12 +101,15 @@ public class RandomRecoveryTest
         private CrystalControl control = default!;
         private int counter;
         private bool isJournalLost;
+        private bool isExaminable; // Whether the storage files left by the previous session can be deleted.
 
         private ICrystal<RandomRoot> Crystal => this.control.GetCrystal<RandomRoot>();
 
         private bool HasLongText => seed % 2 == 0; // Long texts are not recorded in the journal until they are saved.
 
         private bool IsDynamic => seed % 4 >= 2; // The crystal is created after CrystalControl.PrepareAndLoad().
+
+        private bool IsLocked => seed % 5 >= 3; // Some journal files cannot be read when the crystal is loaded.
 
         public async Task Run()
         {
@@ -119,7 +122,9 @@ public class RandomRecoveryTest
                     await this.Operate();
                 }
 
-                // Unnecessary files must not be left after a clean shutdown.
+                // Unnecessary files must not be left.
+                await this.Restart("Crash");
+                await this.CleanStorages();
                 await this.Restart("Stop");
                 var numberOfPoints = await Count(this.Crystal.Data);
                 await this.scope.Stop();
@@ -210,20 +215,130 @@ public class RandomRecoveryTest
             return count;
         }
 
+        private async Task CleanStorages()
+        {
+            this.operations.Add("Clean");
+            await this.scope.CleanStorages();
+            if (!this.isExaminable || File.Exists(Path.Combine(this.scope.StorageDirectory, "KeepUnlistedFiles.txt")))
+            {
+                return;
+            }
+
+            // The files replaced in this session are deleted after the journal has been saved.
+            await this.control.StoreJournal();
+            await this.scope.WaitForFiler();
+            var storage = this.Crystal.Storage;
+            var index = storage.GetType().GetProperty("storageData", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(storage)!;
+            var indexedFiles = (uint[])index.GetType().GetMethod("GetFileArray")!.Invoke(index, null)!;
+            var referencedFiles = (uint[])typeof(StorageMap).GetMethod("GetReferencedFiles", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(storage.StorageMap, [null])!;
+            var files = this.scope.GetStorageFiles().Select(x => Convert.ToUInt32(Path.GetFileName(Path.GetDirectoryName(x)) + Path.GetFileName(x), 16)).ToHashSet();
+            Assert.Empty(referencedFiles.Except(files));
+            Assert.Empty(files.Except(indexedFiles).Except(referencedFiles));
+        }
+
         private async Task Start()
         {
-            this.control = await this.scope.Start(x =>
+            while (await this.StartWithLockedJournal())
+            {// The journal files are no longer locked, but the session has ended.
+            }
+
+            if (this.scope.HasStarted)
             {
-                if (!this.IsDynamic)
-                {
-                    x.Add<RandomRoot>();
-                }
-            });
+                this.control = this.scope.Control;
+                Assert.Equal(CrystalResult.Success, await this.control.PrepareAndLoad(false));
+            }
+            else
+            {
+                this.control = await this.scope.Start(this.Register);
+            }
 
             if (this.IsDynamic)
             {
-                this.control.GetOrCreateCrystal<RandomRoot>(this.scope.GetConfiguration<RandomRoot>());
+                var crystal = this.control.GetOrCreateCrystal<RandomRoot>(this.scope.GetConfiguration<RandomRoot>());
+                Assert.Equal(CrystalResult.Success, await crystal.PrepareAndLoad(false));
             }
+        }
+
+        private void Register(RecoveryScope.Registration registration)
+        {
+            if (!this.IsDynamic)
+            {
+                registration.Add<RandomRoot>();
+            }
+        }
+
+        /// <summary>
+        /// Loads the data while some journal files cannot be read, and saves or terminates the session.
+        /// </summary>
+        /// <returns><see langword="true"/> if the session has been terminated, and another one can be started.</returns>
+        private async Task<bool> StartWithLockedJournal()
+        {
+            if (!this.IsLocked || !Directory.Exists(this.scope.JournalDirectory) || this.random.Next(3) == 0)
+            {
+                return false;
+            }
+
+            var files = Directory.GetFiles(this.scope.JournalDirectory).Order(StringComparer.Ordinal).ToArray();
+            var rate = this.random.Next(1, 4);
+            var locks = files.Where(x => this.random.Next(rate) == 0).Select(x => new FileStream(x, FileMode.Open, FileAccess.Read, FileShare.None)).ToArray();
+            this.operations.Add($"Lock({locks.Length}/{files.Length})");
+            var isTerminated = false;
+            try
+            {
+                var result = await this.scope.TryStart(this.Register);
+                var control = this.scope.Control;
+                ICrystal<RandomRoot>? crystal = default;
+                if (result == CrystalResult.Success)
+                {
+                    crystal = control.GetOrCreateCrystal<RandomRoot>(this.scope.GetConfiguration<RandomRoot>());
+                    result = await crystal.PrepareAndLoad(false);
+                }
+                else if (!this.IsDynamic)
+                {
+                    crystal = control.GetCrystal<RandomRoot>();
+                }
+
+                this.operations.Add(result.ToString());
+                Assert.True(result is CrystalResult.Success or CrystalResult.FileOperationError);
+                if (result != CrystalResult.Success && crystal is not null && this.random.Next(2) == 0)
+                {
+                    Assert.Throws<IOException>(() => crystal.Data);
+                }
+
+                switch (this.random.Next(6))
+                {
+                    case 0:
+                        this.operations.Add("Store");
+                        await control.Store(TestContext.Current.CancellationToken);
+                        break;
+                    case 1:
+                        this.operations.Add("StoreAndRelease");
+                        await control.StoreAndRelease(TestContext.Current.CancellationToken);
+                        break;
+                    case 2:
+                        this.operations.Add("StoreJournal");
+                        await control.StoreJournal();
+                        break;
+                    case 3 when result != CrystalResult.Success:
+                        this.operations.Add("Stop");
+                        await this.scope.Stop(false);
+                        isTerminated = true;
+                        break;
+                }
+            }
+            finally
+            {
+                Array.ForEach(locks, x => x.Dispose());
+            }
+
+            if (!isTerminated && this.random.Next(3) == 0)
+            {
+                this.operations.Add("Crash");
+                await this.scope.Crash(false);
+                isTerminated = true;
+            }
+
+            return isTerminated;
         }
 
         private async Task Operate()
@@ -369,8 +484,15 @@ public class RandomRecoveryTest
             }
             else if (n < 96)
             {
-                this.operations.Add("Merge");
-                await this.control.MergeJournalForTest();
+                if (this.random.Next(2) == 0)
+                {
+                    this.operations.Add("Merge");
+                    await this.control.MergeJournalForTest();
+                }
+                else
+                {
+                    await this.CleanStorages();
+                }
             }
             else if (n < 97)
             {
@@ -421,6 +543,8 @@ public class RandomRecoveryTest
                 await this.scope.Crash(operation == "Crash");
             }
 
+            this.isExaminable = operation != "Stop";
+            this.scope.AgeFiles();
             await this.Start();
             var actual = await Describe(this.Crystal.Data);
             if (operation != "CrashWithoutJournal")

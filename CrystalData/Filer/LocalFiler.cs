@@ -330,7 +330,7 @@ TryWrite:
         => Path.GetFullPath(CrystalControl.GetRootedFile(this.CrystalControl, path));
 
     private static PathInformation ToPathInformation(ref FileSystemEntry x)
-        => x.IsDirectory ? new(x.ToFullPath()) : new(x.ToFullPath(), x.Length);
+        => x.IsDirectory ? new(x.ToFullPath()) : new(x.ToFullPath(), x.Length, x.LastWriteTimeUtc.UtcDateTime);
 
     private static (bool Success, string RootedPath) CheckPath(CrystalControl crystalControl, string file)
     {

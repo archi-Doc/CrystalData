@@ -30,6 +30,7 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
     private Task<CrystalResult>? initialSaveTask;
     private bool requiresSave;
     private TData? data;
+    private TData? loadedData; // The data that is not accessible yet, because the journal could not be applied.
     private CrystalFiler? crystalFiler;
     private IStorage? storage;
     private Waypoint waypoint;
@@ -120,7 +121,7 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
         set => this.leadingJournalPosition = Arc.BaseHelper.CircularMax(this.leadingJournalPosition, value);
     }
 
-    public ulong RequiredJournalPosition => Volatile.Read(ref this.requiredJournalPosition);
+    public ulong RequiredJournalPosition => this.ReplayResult.IsSuccess() ? Volatile.Read(ref this.requiredJournalPosition) : 0; // CrystalControl keeps the records of incomplete replays.
 
     public bool IsOutdated => this.isOutdated;
 
@@ -159,7 +160,7 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
                 ? configuration with { IsSingleton = true, }
                 : configuration;
             this.PrepareCrystalConfiguration();
-            this.requiresSave = this.data is not null;
+            this.requiresSave = this.data is not null || this.loadedData is not null;
             this.leadingJournalPosition = 0; // The position belongs to the previous file.
             this.isOutdated = false;
             this.crystalFiler = null;
@@ -176,7 +177,7 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
         {
             this.originalCrystalConfiguration = this.originalCrystalConfiguration with { FileConfiguration = configuration, };
             this.PrepareCrystalConfiguration();
-            this.requiresSave = this.data is not null;
+            this.requiresSave = this.data is not null || this.loadedData is not null;
             this.leadingJournalPosition = 0; // The position belongs to the previous file.
             this.isOutdated = false;
             this.crystalFiler = null;
@@ -305,14 +306,43 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
         this.SetTimeForDataSaving(0);
     }
 
+    async Task ICrystalInternal.SuspendLoading()
+    {
+        if (IsMetadata)
+        {// The storage uses its metadata directly.
+            return;
+        }
+
+        using var loadScope = await this.loadSemaphore.EnterScopeAsync().ConfigureAwait(false);
+        using (await this.semaphore.EnterScopeAsync().ConfigureAwait(false))
+        {
+            if (this.State == CrystalState.Prepared && this.data is not null &&
+                (this.ReplayResult.IsFailure() || this.storage is SimpleStorage { IsReplayed: false, }))
+            {
+                this.loadedData = this.data;
+                this.data = null;
+                this.State = CrystalState.Initial;
+            }
+        }
+    }
+
     #endregion
 
     #region IPersistable
 
     async Task<CrystalResult> IPersistable.StoreData(StoreMode storeMode, CancellationToken cancellationToken)
     {
-        using var storeScope = await this.storeSemaphore.EnterScopeAsync().ConfigureAwait(false);
-        using var loadScope = await this.loadSemaphore.EnterScopeAsync().ConfigureAwait(false);
+        if (cancellationToken.CanBeCanceled && StoreContext.Current is null)
+        {// Pass the token to the storage points in the data.
+            StoreContext.Current = new() { CancellationToken = cancellationToken, };
+        }
+
+        if (!await this.TryEnterStoreLock(cancellationToken).ConfigureAwait(false))
+        {
+            return CrystalResult.NotStarted;
+        }
+
+        using var storeScope = new StoreLockScope(this);
         cancellationToken.ThrowIfCancellationRequested();
         var initialSaveSucceeded = this.initialSaveTask is null ||
             await this.initialSaveTask.ConfigureAwait(false) == CrystalResult.Success;
@@ -350,6 +380,10 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
         }
         else if (obj == null || filer == null)
         {
+            return CrystalResult.NotPrepared;
+        }
+        else if (this.ReplayResult.IsFailure())
+        {// The changes that are not included in the data would be lost, since the journal is applied from the position of the latest snapshot.
             return CrystalResult.NotPrepared;
         }
 
@@ -836,10 +870,14 @@ Exit:
                 this.storage = null;
                 return result;
             }
+        }
 
-            if (!IsMetadata)
-            {// The metadata of the storage must be up-to-date before the data is used.
-                await this.CrystalControl.ReplayLoadedCrystals().ConfigureAwait(false);
+        if (!IsMetadata && this.storage is SimpleStorage simpleStorage)
+        {// The metadata of the storage must be up-to-date before the data is used.
+            result = await simpleStorage.ReplayMetadata().ConfigureAwait(false);
+            if (result.IsFailure())
+            {
+                return result;
             }
         }
 
@@ -848,6 +886,10 @@ Exit:
         {
             this.State = CrystalState.Prepared;
             return CrystalResult.Success;
+        }
+        else if (this.loadedData is not null)
+        {// The previous attempt could not apply the journal.
+            return await this.CompleteLoading(this.loadedData).ConfigureAwait(false);
         }
 
         var singletonData = this.data;
@@ -935,15 +977,13 @@ Exit:
             if (!IsMetadata && this.CrystalConfiguration.HasHistoryFiles)
             {// The metadata of auxiliary storage is added by SimpleStorage.
                 this.CrystalControl.AddReplayTarget(this, data);
-                await this.CrystalControl.ReplayLoadedCrystals().ConfigureAwait(false);
             }
 
-            this.data = data; // Other threads can access the data from now on.
-            this.State = CrystalState.Prepared;
-            return CrystalResult.Success;
+            return await this.CompleteLoading(data).ConfigureAwait(false);
         }
         else
         {// Not loaded
+            await this.ReportDataLoss().ConfigureAwait(false);
             this.data = singletonData;
             this.ResetWaypoint(true);
 
@@ -951,6 +991,24 @@ Exit:
             this.State = CrystalState.Prepared;
             return CrystalResult.Success;
         }
+    }
+
+    /// <summary>
+    /// Applies the journal to the loaded data, and makes the data accessible.
+    /// </summary>
+    private async Task<CrystalResult> CompleteLoading(TData data)
+    {// this.semaphore.EnterScope()
+        var result = await this.CrystalControl.ReplayLoadedCrystal(this).ConfigureAwait(false);
+        if (result.IsFailure())
+        {// The next attempt continues the replay.
+            this.loadedData = data;
+            return result;
+        }
+
+        this.loadedData = null;
+        this.data = data; // Other threads can access the data from now on.
+        this.State = CrystalState.Prepared;
+        return CrystalResult.Success;
     }
 
     #endregion
@@ -995,7 +1053,17 @@ Exit:
         {// Data loaded but not up-to-date, attempt to rebuild using the Journal (the changes in storage objects are restored only by CrystalControl.ReadJournal()).
             storageMap?.Storage = this.storage!; // To obtain storage.NumberOfHistoryFiles.
             var journalPosition = journal.GetCurrentPosition();
-            if (await journal.RestoreData(data.Waypoint.JournalPosition, journalPosition, data.Result.Data, data.Waypoint.Plane).ConfigureAwait(false) is TData restoredData)
+            (CrystalResult Result, object? Data) restoreResult = (CrystalResult.NotFound, default);
+            if (data.Waypoint.JournalPosition.CircularCompareTo(journalPosition) <= 0)
+            {// Otherwise, the journal has lost the records.
+                restoreResult = await journal.TryRestoreData(data.Waypoint.JournalPosition, journalPosition, data.Result.Data, TinyhandTypeIdentifier.GetTypeIdentifier<TData>(), data.Waypoint.Plane).ConfigureAwait(false);
+            }
+
+            if (restoreResult.Result.IsUnreadable())
+            {// The older data must not be used, since the latest data can be restored later.
+                return (restoreResult.Result, default, default);
+            }
+            else if (restoreResult.Data is TData restoredData)
             {
                 this.LeadingJournalPosition = journalPosition; // To prevent double loading when ReadJournal is called later, update LeadingJournalPosition.
                 deserializedData = restoredData;
@@ -1005,11 +1073,16 @@ Exit:
             else
             {
                 this.CrystalControl.LogUnit.RootLogService.GetLogger<TData>().GetWriter(LogLevel.Error)?.Write(CrystalDataHashed.CrystalObject.RestoreFailure);
+                await this.ReportDataLoss().ConfigureAwait(false);
                 if (!IsMetadata)
                 {// Later changes can be restored only if there is a snapshot that follows the lost records.
                     ((ICrystalInternal)this).RequestSave(true);
                 }
             }
+        }
+        else if (this.isOutdated && this.CrystalControl.Journal is null)
+        {
+            await this.ReportDataLoss().ConfigureAwait(false);
         }
 
         // Without history files, CrystalFiler still sets the hash of the loaded file to prevent saving the same data.
@@ -1026,6 +1099,53 @@ Exit:
         }
 
         return storage;
+    }
+
+    /// <summary>
+    /// Acquires <see cref="storeSemaphore"/> and <see cref="loadSemaphore"/>. The background task does not wait for them.
+    /// </summary>
+    /// <param name="cancellationToken">A token to cancel the wait.</param>
+    /// <returns><see langword="false"/> if the locks are not available for the background task, which tries it again in the next second.</returns>
+    /// <exception cref="OperationCanceledException">The operation was canceled.</exception>
+    private async ValueTask<bool> TryEnterStoreLock(CancellationToken cancellationToken)
+    {
+        if (!await TryEnter(this.storeSemaphore).ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        var succeeded = false;
+        try
+        {
+            succeeded = await TryEnter(this.loadSemaphore).ConfigureAwait(false);
+            return succeeded;
+        }
+        finally
+        {
+            if (!succeeded)
+            {
+                this.storeSemaphore.Exit();
+            }
+        }
+
+        async ValueTask<bool> TryEnter(SemaphoreLock semaphoreLock)
+        {
+            if (semaphoreLock.TryEnter())
+            {
+                return true;
+            }
+            else if (StoreContext.Current is { IsBackground: true, })
+            {// The crystal is being loaded, or saved by a user, who may wait for a locked storage point.
+                this.SetTimeForDataSaving(1);
+                return false;
+            }
+            else if (!await semaphoreLock.EnterAsync(cancellationToken).ConfigureAwait(false))
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
+
+            return true;
+        }
     }
 
     [MemberNotNull(nameof(data))]
@@ -1250,5 +1370,17 @@ Exit:
         this.crystalConfiguration = configuration;
         this.saveIntervalInSeconds = (int)Math.Clamp(configuration.SaveInterval.TotalSeconds, MinimumSaveIntervalInSeconds, CrystalControl.MaximumDelaySeconds);
         this.SetTimeForDataSaving(this.saveIntervalInSeconds);
+    }
+
+    /// <summary>
+    /// Releases the locks acquired by <see cref="TryEnterStoreLock(CancellationToken)"/>.
+    /// </summary>
+    private readonly struct StoreLockScope(CrystalObject<TData> crystal) : IDisposable
+    {
+        public void Dispose()
+        {
+            crystal.loadSemaphore.Exit();
+            crystal.storeSemaphore.Exit();
+        }
     }
 }

@@ -13,17 +13,7 @@ public enum AddStorageResult
     Success,
 
     /// <summary>
-    /// The path is already in use.
-    /// </summary>
-    DuplicatePath,
-
-    /// <summary>
     /// The directory cannot be created.
     /// </summary>
     WriteError,
-
-    /// <summary>
-    /// The access key of the bucket is missing.
-    /// </summary>
-    NoStorageKey,
 }

@@ -75,6 +75,7 @@ public abstract partial record StorageConfiguration
     /// <summary>
     /// Gets the directory of the storage. Do not put other files in it, because it is deleted together with the crystal.
     /// </summary>
+    /// <remarks>After a crash, files with the names of storage files that are not listed in the metadata are deleted. If metadata has been lost, they are kept.</remarks>
     [Key("Directory")]
     public DirectoryConfiguration DirectoryConfiguration { get; init; }
 

@@ -25,6 +25,14 @@ public partial class SimpleJournal : IJournal
     internal readonly record struct Excess(ulong Start, ulong FirstEnd, ulong End, bool IsDoubled);
 
     /// <summary>
+    /// Represents the result of reading records.
+    /// </summary>
+    /// <param name="Result">The result. If it is <see cref="CrystalExtensions.IsUnreadable(CrystalResult)"/>, a file may be readable later; otherwise, a failure is permanent.</param>
+    /// <param name="Position">The position after the records, or the position of the first record that cannot be read.</param>
+    /// <param name="Data">The records, or empty after a failure. Return the memory once.</param>
+    internal readonly record struct ReadResult(CrystalResult Result, ulong Position, BytePool.RentedMemory Data);
+
+    /// <summary>
     /// The file extension of a complete journal file.
     /// </summary>
     public const string CompleteSuffix = ".complete";
@@ -40,6 +48,7 @@ public partial class SimpleJournal : IJournal
     public const int RecordBufferLength = 1024 * 1024 * 1; // 1MB
     internal const int WaypointRecordLength = 4; // Size(3), JournalType(1)
     private const int MergeThresholdNumber = 100;
+    private const int MaxReadAttempts = 10;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SimpleJournal"/> class. It is called by <see cref="CrystalControl"/>.
@@ -83,6 +92,11 @@ public partial class SimpleJournal : IJournal
     /// Gets a value indicating whether a gap was found when the files were listed, so that the records before it have been lost.
     /// </summary>
     internal bool HasLostBooks { get; private set; }
+
+    /// <summary>
+    /// Gets a value indicating whether there were no files when the journal was prepared: it is new, or all files have been lost.
+    /// </summary>
+    internal bool HasNoBooks { get; private set; }
 
     private readonly SemaphoreLock storeLock = new();
     private CrystalControl crystalControl;
@@ -149,6 +163,7 @@ public partial class SimpleJournal : IJournal
 
         this.books = mainList.Books;
         this.recordBufferPosition = mainList.Position;
+        this.HasNoBooks = this.books.Count == 0;
 
         // Listed books are linked to IncompleteChain without IncompleteLinkAdded(), while deleting them calls IncompleteLinkRemoved().
         this.incompleteSize = 0;
@@ -307,45 +322,8 @@ public partial class SimpleJournal : IJournal
     /// <inheritdoc/>
     public async Task<(ulong NextPosition, BytePool.RentedMemory Data)> ReadJournalAsync(ulong position)
     {
-        using (this.lockRecordBuffer.EnterScope())
-        {
-            this.FlushRecordBufferInternal();
-        }
-
-        ulong length, nextPosition;
-        using (this.lockBooks.EnterScope())
-        {
-            var startBook = this.books.PositionChain.GetUpperBound(position);
-            if (startBook == null || startBook.NextPosition <= position)
-            {
-                return (0, default);
-            }
-
-            var requestedLength = (ulong)Math.Max(this.SimpleJournalConfiguration.CompleteBookLength, 0);
-            var lastPosition = position > ulong.MaxValue - requestedLength ? ulong.MaxValue : position + requestedLength;
-            var endBook = this.books.PositionChain.GetUpperBound(lastPosition);
-            if (endBook == null)
-            {
-                return (0, default);
-            }
-
-            length = endBook.NextPosition - position; // > 0
-            nextPosition = endBook.NextPosition;
-            if (length > int.MaxValue)
-            {
-                return (0, default);
-            }
-        }
-
-        var memoryOwner = BytePool.Default.Rent((int)length).AsMemory(0, (int)length);
-        var success = await this.ReadJournalAsync(position, nextPosition, memoryOwner.Memory).ConfigureAwait(false);
-        if (!success)
-        {
-            memoryOwner.Return();
-            return (0, default);
-        }
-
-        return (nextPosition, memoryOwner);
+        var result = await this.ReadBooks(position).ConfigureAwait(false);
+        return result.Result.IsSuccess() ? (result.Position, result.Data) : default;
     }
 
     /// <summary>
@@ -356,107 +334,74 @@ public partial class SimpleJournal : IJournal
     /// <param name="data">The memory that receives the data, with at least <paramref name="end"/> - <paramref name="start"/> bytes.</param>
     /// <returns><see langword="true"/> if all bytes were read; otherwise, <see langword="false"/>.</returns>
     public async Task<bool> ReadJournalAsync(ulong start, ulong end, Memory<byte> data)
-    {// [start, end) = [start, end -1]
-        if (end < start || end - start > (ulong)data.Length)
-        {
-            return false;
-        }
+        => (await this.ReadRange(start, end, data).ConfigureAwait(false)).Result.IsSuccess();
 
-        var length = (int)(end - start);
-        if (length == 0)
-        {
-            return true;
-        }
+    Task<bool> IPersistable.TestJournal()
+        => Task.FromResult(true);
 
+    /// <summary>
+    /// Reads the records from a position to the end of a book. To read the whole journal, continue at the returned position.
+    /// </summary>
+    /// <param name="position">The position of the first byte.</param>
+    /// <param name="limit">The position after the last byte to be read, or 0 for no limit.</param>
+    /// <returns>The records, or the reason of the failure.</returns>
+    internal async Task<ReadResult> ReadBooks(ulong position, ulong limit = 0)
+    {
         using (this.lockRecordBuffer.EnterScope())
         {
             this.FlushRecordBufferInternal();
         }
 
-        data = data[..length];
-        var retry = 0;
-        List<Book>? loadList = null;
-
-Load:
-        if (retry++ >= 2 || this.rawFiler == null)
-        {
-            return false;
-        }
-
-        if (loadList is not null)
-        {
-            foreach (var x in loadList)
-            {
-                if (!await this.LoadBook(x).ConfigureAwait(false))
-                {
-                    return false;
-                }
-            }
-        }
-
+        ulong nextPosition;
         using (this.lockBooks.EnterScope())
         {
-            var startBook = this.books.PositionChain.GetUpperBound(start);
-            var endBook = this.books.PositionChain.GetUpperBound(end - 1);
-            if (startBook is null || endBook is null)
+            var startBook = this.books.PositionChain.GetUpperBound(position);
+            if (startBook == null || startBook.NextPosition <= position)
             {
-                return false;
-            }
-            else if (endBook.NextPosition < end)
-            {
-                return false;
+                return new(CrystalResult.NotFound, position, default);
             }
 
-            // range.Lower.Position <= start, range.Upper.Position < end
-
-            // Check
-            loadList?.Clear();
-            for (var book = startBook; book != null; book = book.PositionLink.Next)
+            var requestedLength = (ulong)Math.Max(this.SimpleJournalConfiguration.CompleteBookLength, 0);
+            var lastPosition = position > ulong.MaxValue - requestedLength ? ulong.MaxValue : position + requestedLength;
+            var endBook = this.books.PositionChain.GetUpperBound(lastPosition);
+            if (endBook == null)
             {
-                if (!book.IsInMemory)
-                {// Load
-                    if (book.Path is not null)
-                    {
-                        (loadList ??= new()).Add(book);
-                    }
-                }
-
-                if (book == endBook)
-                {
-                    break;
-                }
+                return new(CrystalResult.NotFound, position, default);
             }
 
-            // Load
-            if (loadList is { Count: > 0 })
+            nextPosition = endBook.NextPosition;
+            if (limit != 0)
             {
-                goto Load;
+                nextPosition = BaseHelper.CircularMin(nextPosition, limit);
             }
 
-            // Read
-            var dataPosition = 0;
-            for (var book = startBook; book != null; book = book.PositionLink.Next)
+            if (nextPosition - position > int.MaxValue)
             {
-                if (!book.TryReadBufferInternal(start, data.Span.Slice(dataPosition), out var readLength))
-                {// Fatal
-                    return false;
-                }
-
-                dataPosition += readLength;
-                start += (ulong)readLength;
-
-                if (book == endBook)
-                {// Complete
-                    return dataPosition == length;
-                }
+                return new(CrystalResult.NotFound, position, default);
             }
-
-            return false;
         }
+
+        return await this.ReadRange(position, nextPosition).ConfigureAwait(false);
     }
 
-    Task<bool> IPersistable.TestJournal()
-        => Task.FromResult(true);
+    /// <summary>
+    /// Reads the records between two positions.
+    /// </summary>
+    /// <param name="start">The position of the first byte.</param>
+    /// <param name="end">The position after the last byte.</param>
+    /// <returns>The records, or the reason of the failure.</returns>
+    internal async Task<ReadResult> ReadRange(ulong start, ulong end)
+    {
+        var length = (int)(end - start);
+        var memoryOwner = BytePool.Default.Rent(length).AsMemory(0, length);
+        var (result, position) = await this.ReadRange(start, end, memoryOwner.Memory).ConfigureAwait(false);
+        if (result.IsFailure())
+        {
+            memoryOwner = memoryOwner.Return();
+        }
+
+        return new(result, position, memoryOwner);
+    }
 
     internal async Task<CrystalResult> StoreJournalAsync(bool mergeBooks, StoreMode storeMode, CancellationToken cancellationToken)
     {
@@ -577,6 +522,19 @@ Load:
         using (this.lockBooks.EnterScope())
         {
             return (this.books.PositionChain.GetUpperBound(position) ?? this.books.PositionChain.First)?.Position ?? 0;
+        }
+    }
+
+    /// <summary>
+    /// Gets the position of the book that follows the one with a journal position.
+    /// </summary>
+    /// <param name="position">The journal position.</param>
+    /// <returns>The position after the last record in the book, or 0 if there is no such book.</returns>
+    internal ulong GetNextBookPosition(ulong position)
+    {
+        using (this.lockBooks.EnterScope())
+        {
+            return this.books.PositionChain.GetUpperBound(position) is { } book && book.NextPosition > position ? book.NextPosition : 0;
         }
     }
 
@@ -712,6 +670,27 @@ Load:
     private static bool IsDeletable(Book book)
         => book.PositionLink.Next is { IsSaved: true };
 
+    /// <summary>
+    /// Determines whether the other books contain all records of a book.
+    /// </summary>
+    private static bool IsCovered(Book.GoshujinClass books, Book target)
+    {
+        var position = target.Position;
+        foreach (var x in books)
+        {// Ordered by position
+            if (x.Position > position)
+            {
+                break;
+            }
+            else if (x.NextPosition > position)
+            {
+                position = x.NextPosition;
+            }
+        }
+
+        return position >= target.NextPosition;
+    }
+
     private void LimitMemoryUsageInternal()
     {// using (this.lockBooks.EnterScope())
         while (this.memoryUsage > this.SimpleJournalConfiguration.MaxMemoryCapacity)
@@ -765,7 +744,11 @@ Load:
             return (restoreResult, books, 1);
         }
 
-        await this.RemoveOverlappingBooks(rawFiler, books).ConfigureAwait(false);
+        var overlappingResult = await this.RemoveOverlappingBooks(rawFiler, books).ConfigureAwait(false);
+        if (overlappingResult.IsFailure())
+        {
+            return (overlappingResult, books, 1);
+        }
 
         foreach (var x in books)
         {
@@ -803,7 +786,7 @@ Load:
 
         foreach (var x in backupBooks.OrderBy(x => x.Position).ThenByDescending(x => x.Length))
         {
-            if (IsCovered(x))
+            if (IsCovered(books, x))
             {
                 continue;
             }
@@ -811,7 +794,11 @@ Load:
             var result = await this.backupFiler.ReadAsync(x.Path!, 0, -1).ConfigureAwait(false);
             try
             {
-                if (result.IsFailure || !x.IsValidData(result.Data.Span))
+                if (this.IsRequired(x, result.Result))
+                {// The books before it must not be deleted.
+                    return result.Result;
+                }
+                else if (result.IsFailure || !x.IsValidData(result.Data.Span))
                 {
                     this.logger.GetWriter(LogLevel.Warning)?.Write($"Invalid backup: {x}");
                     continue;
@@ -840,45 +827,144 @@ Load:
         }
 
         return CrystalResult.Success;
+    }
 
-        bool IsCovered(Book target)
+    private async Task<(CrystalResult Result, ulong Position)> ReadRange(ulong start, ulong end, Memory<byte> data)
+    {// [start, end) = [start, end -1]
+        if (end < start || end - start > (ulong)data.Length)
         {
-            var position = target.Position;
-            foreach (var x in books)
-            {// Ordered by position
-                if (x.Position > position)
+            return (CrystalResult.NotFound, start);
+        }
+
+        var length = (int)(end - start);
+        if (length == 0)
+        {
+            return (CrystalResult.Success, end);
+        }
+        else if (this.rawFiler is null)
+        {
+            return (CrystalResult.NotPrepared, start);
+        }
+
+        using (this.lockRecordBuffer.EnterScope())
+        {
+            this.FlushRecordBufferInternal();
+        }
+
+        data = data[..length];
+        List<Book>? loadList = null;
+        for (var i = 0; i < MaxReadAttempts; i++)
+        {
+            using (this.lockBooks.EnterScope())
+            {
+                var startBook = this.books.PositionChain.GetUpperBound(start);
+                var endBook = this.books.PositionChain.GetUpperBound(end - 1);
+                if (startBook is null || endBook is null || endBook.NextPosition < end)
                 {
-                    break;
+                    return (CrystalResult.NotFound, start);
                 }
-                else if (x.NextPosition > position)
+
+                // range.Lower.Position <= start, range.Upper.Position < end
+
+                // Check
+                loadList?.Clear();
+                for (var book = startBook; book != null; book = book.PositionLink.Next)
                 {
-                    position = x.NextPosition;
+                    if (!book.IsInMemory)
+                    {// Load
+                        if (book.Path is not null)
+                        {
+                            (loadList ??= new()).Add(book);
+                        }
+                    }
+
+                    if (book == endBook)
+                    {
+                        break;
+                    }
+                }
+
+                if (loadList is not { Count: > 0 })
+                {// Read
+                    return ReadBuffer(startBook, endBook);
                 }
             }
 
-            return position >= target.NextPosition;
+            // Load
+            foreach (var x in loadList)
+            {
+                var result = await this.LoadBook(x).ConfigureAwait(false);
+                if (result.IsFailure())
+                {// The books before it are in memory.
+                    return (result, BaseHelper.CircularMax(x.Position, start));
+                }
+            }
+        }
+
+        return (CrystalResult.Aborted, start); // The books are merged or released while the others are being loaded.
+
+        (CrystalResult Result, ulong Position) ReadBuffer(Book startBook, Book endBook)
+        {// using (this.lockBooks.EnterScope())
+            var position = start;
+            for (var book = startBook; book != null; book = book.PositionLink.Next)
+            {
+                if (!book.TryReadBufferInternal(position, data.Span.Slice((int)(position - start)), out var readLength))
+                {// Fatal
+                    break;
+                }
+
+                position += (ulong)readLength;
+                if (book == endBook)
+                {// Complete
+                    break;
+                }
+            }
+
+            return (position == end ? CrystalResult.Success : CrystalResult.NotFound, position);
         }
     }
 
-    private async Task<bool> LoadBook(Book book)
+    /// <summary>
+    /// Loads the records of a book into memory.
+    /// </summary>
+    /// <param name="book">The book.</param>
+    /// <returns><see cref="CrystalResult.Success"/>, or the reason of the failure. If the file or its backup may be readable later, the result is not a permanent failure.</returns>
+    private async Task<CrystalResult> LoadBook(Book book)
     {
-        if (this.rawFiler is not null && book.Path is { } path &&
-            await Load(this.rawFiler, path).ConfigureAwait(false))
+        var result = CrystalResult.NotFound;
+        if (this.rawFiler is not null && book.Path is { } path)
         {
-            return true;
+            result = await Load(this.rawFiler, path).ConfigureAwait(false);
         }
 
-        return this.backupFiler is not null && this.BackupConfiguration is not null &&
-            await Load(this.backupFiler, StorageHelper.CombineWithSlash(this.BackupConfiguration.Path, book.GetFileName())).ConfigureAwait(false);
+        if (result.IsFailure() && this.backupFiler is not null && this.BackupConfiguration is not null)
+        {
+            var backupResult = await Load(this.backupFiler, StorageHelper.CombineWithSlash(this.BackupConfiguration.Path, book.GetFileName())).ConfigureAwait(false);
+            if (backupResult.IsSuccess() || !result.IsUnreadable())
+            {
+                result = backupResult;
+            }
+        }
 
-        async Task<bool> Load(IFiler filer, string path)
+        return result;
+
+        async Task<CrystalResult> Load(IFiler filer, string path)
         {
             var result = await filer.ReadAsync(path, 0, -1).ConfigureAwait(false);
             try
             {
                 using (this.lockBooks.EnterScope())
-                {// The book may have been merged or loaded in the meantime.
-                    return book.Goshujin is null || book.IsInMemory || (result.IsSuccess && book.TrySetBuffer(result.Data));
+                {
+                    if (book.Goshujin is null || book.IsInMemory)
+                    {// The book has been merged or loaded in the meantime.
+                        return CrystalResult.Success;
+                    }
+                    else if (result.IsFailure)
+                    {
+                        return result.Result;
+                    }
+
+                    return book.TrySetBuffer(result.Data) ? CrystalResult.Success : CrystalResult.CorruptedData;
                 }
             }
             finally
@@ -888,7 +974,7 @@ Load:
         }
     }
 
-    private async Task RemoveOverlappingBooks(IFiler filer, Book.GoshujinClass books)
+    private async Task<CrystalResult> RemoveOverlappingBooks(IFiler filer, Book.GoshujinClass books)
     {
         // A crash during merge cleanup can leave a merged book alongside the originals it covers.
         var ordered = books.OrderBy(x => x.Position).ThenByDescending(x => x.Length).ToArray();
@@ -921,6 +1007,11 @@ Load:
                 if (result.IsFailure || !candidate.IsValidData(result.Data.Span))
                 {// Keep the originals if their replacement is unreadable or incomplete.
                     candidate.Goshujin = null;
+                    if (!IsCovered(books, candidate) && this.IsRequired(candidate, result.Result))
+                    {// Some of the originals have already been deleted.
+                        return result.Result;
+                    }
+
                     if (result.IsSuccess)
                     {
                         filer.DeleteAndForget(candidate.Path);
@@ -943,7 +1034,18 @@ Load:
                 }
             }
         }
+
+        return CrystalResult.Success;
     }
+
+    /// <summary>
+    /// Determines whether the journal must not be used without a book, because it contains necessary records, and its file may be readable later.
+    /// </summary>
+    /// <param name="book">The book.</param>
+    /// <param name="result">The result of reading its file.</param>
+    private bool IsRequired(Book book, CrystalResult result)
+        => result.IsUnreadable() && this.crystalControl.RequiresReplay &&
+        book.NextPosition.CircularCompareTo(this.crystalControl.CrystalSupplement.ObsoleteJournalPosition) > 0;
 
     private ulong CheckBooksInternal(Book.GoshujinClass books)
     {

@@ -19,7 +19,7 @@ namespace CrystalData;
 /// Without a storage, the data is saved as a part of the crystal.<br/>
 /// <b>Reading</b>: <see cref="TryGet()"/>. <b>Changing</b>: <see cref="TryLock(AcquisitionMode, Func{IStructuralObject, TData}?)"/>.
 /// Do not keep a reference to the data, and do not change it outside a scope: changes of an object that has been released are not saved.<br/>
-/// <b>Saving</b>: changes of structural data are saved automatically. If <typeparamref name="TData"/> is not structural, call <see cref="AddToSaveQueue(int)"/> after a change.<br/>
+/// <b>Saving</b>: changes of structural data are saved automatically. If <typeparamref name="TData"/> is not structural, call <see cref="AddToSaveQueue()"/> after a change.<br/>
 /// <b>Deleting</b>: call <see cref="DeleteData(DateTime, bool)"/>. Removing or replacing the storage point does not delete its files.<br/>
 /// <b>Derived classes</b>: use keys from 1, because key 0 is reserved. A derived class always needs a storage; without it, the data is not saved.
 /// </remarks>
@@ -133,7 +133,7 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     /// <remarks>
     /// The result is the live object. While another thread changes it in a scope, you can see a part of the changes. For consistent data, use <see cref="TryLock(AcquisitionMode, Func{IStructuralObject, TData}?)"/> with <see cref="AcquisitionMode.GetOnly"/>.
     /// </remarks>
-    /// <exception cref="IOException">The file exists but cannot be read.</exception>
+    /// <exception cref="IOException">A file that is required exists but cannot be read. Try it again later.</exception>
     public ValueTask<TData?> TryGet(TimeSpan timeout, CancellationToken cancellationToken)
         => this.GetOrCreateStorageObject().TryGet<TData>(timeout, cancellationToken);
 
@@ -144,7 +144,7 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     /// <remarks>
     /// The result is the live object. While another thread changes it in a scope, you can see a part of the changes. For consistent data, use <see cref="TryLock(AcquisitionMode, Func{IStructuralObject, TData}?)"/> with <see cref="AcquisitionMode.GetOnly"/>.
     /// </remarks>
-    /// <exception cref="IOException">The file exists but cannot be read.</exception>
+    /// <exception cref="IOException">A file that is required exists but cannot be read. Try it again later.</exception>
     public ValueTask<TData?> TryGet()
         => this.GetOrCreateStorageObject().TryGet<TData>(ValueLinkSettings.LockTimeout, default);
 
@@ -175,7 +175,7 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     /// The lock is not reentrant. A scope can be held across <see langword="await"/>, but dispose it before you save this storage point or the crystal that contains it.
     /// Do not copy the scope. If you lock a parent and a child, always lock the parent first.
     /// </remarks>
-    /// <exception cref="IOException">The file exists but cannot be read.</exception>
+    /// <exception cref="IOException">A file that is required exists but cannot be read. Try it again later.</exception>
     public ValueTask<DataScope<TData>> TryLock(AcquisitionMode acquisitionMode, TimeSpan timeout, CancellationToken cancellationToken = default, Func<IStructuralObject, TData>? factory = default)
         => this.GetOrCreateStorageObject().TryLock<TData>(this, acquisitionMode, timeout, cancellationToken, factory);
 
@@ -195,7 +195,7 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     /// The lock is not reentrant. A scope can be held across <see langword="await"/>, but dispose it before you save this storage point or the crystal that contains it.
     /// Do not copy the scope. If you lock a parent and a child, always lock the parent first.
     /// </remarks>
-    /// <exception cref="IOException">The file exists but cannot be read.</exception>
+    /// <exception cref="IOException">A file that is required exists but cannot be read. Try it again later.</exception>
     /// <example>
     /// <code>
     /// using (var scope = await point.TryLock())
@@ -228,16 +228,15 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     /// <returns>The data. It is not released until it is unpinned.</returns>
     /// <remarks>Pinned data does not count for <see cref="CrystalOptions.MemoryUsageLimit"/>. To unpin it, lock it and call <c>scope.SetControlState(DataControlState.None)</c>.</remarks>
     /// <exception cref="InvalidOperationException">The storage point has been deleted.</exception>
-    /// <exception cref="IOException">The file exists but cannot be read.</exception>
+    /// <exception cref="IOException">A file that is required exists but cannot be read. Try it again later.</exception>
     public ValueTask<TData> PinData()
         => this.GetOrCreateStorageObject().PinData<TData>();
 
     /// <summary>
     /// Saves the data after <see cref="CrystalOptions.SaveDelay"/>. Call it after changes that are not detected, for example of a <c>byte[]</c>.
     /// </summary>
-    /// <param name="delaySeconds">Not used.</param>
-    public void AddToSaveQueue(int delaySeconds = 0)
-        => ((IStructuralRoot)this.GetOrCreateStorageObject()).AddToSaveQueue(delaySeconds);
+    public void AddToSaveQueue()
+        => ((IStructuralRoot)this.GetOrCreateStorageObject()).AddToSaveQueue();
 
     #endregion
 
@@ -312,7 +311,7 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     {
         if (this.storageObject is { } storageObject)
         {
-            return storageObject.StoreData(storeMode);
+            return storageObject.StorePointData(storeMode);
         }
         else
         {

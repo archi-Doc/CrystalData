@@ -225,6 +225,7 @@ public partial class Counter
 - `Lock` is reentrant, so you can set generated properties while you hold it.
 - If the type has structural members (child objects, collections, or storage points), use `Arc.Threading.SemaphoreLock` instead. It is **not** reentrant: setting a generated property while you hold it waits forever.
 - Never await a save of the data while you hold its lock. The save waits for the lock.
+- Hold the lock only for a short time. The automatic saves of all data wait for it, unlike for the scope of a [storage point](#storage-points).
 
 ### Collections
 
@@ -378,7 +379,7 @@ context.SetCrystalOptions(new CrystalOptions
 
 ### Automatic saves
 
-A background task saves the data after `PrepareAndLoad` has succeeded. A snapshot is only written if the data has changed. Errors are logged, and the save is repeated after `SaveDelay`.
+A background task saves the data after `PrepareAndLoad` has succeeded. A snapshot is only written if the data has changed. Errors are logged, and the save is repeated after `SaveDelay`. A storage point that is locked at this time is saved after the lock has been released. Other data does not wait for it.
 
 If the process ends without `StoreAndRip`, these changes can be lost:
 
@@ -401,6 +402,8 @@ If the process ends without `StoreAndRip`, these changes can be lost:
 
 - The methods of `CrystalControl` throw an `IOException` if something could not be saved.
 - Release all locks and scopes of the data before you await a save. Otherwise, the save waits forever.
+- If other code can hold a scope for a long time, limit the wait with a token: `await control.Store(token)`. Locked storage points are saved last, so the other data has usually been saved when the `OperationCanceledException` is thrown. The locked data is saved in the background later.
+- `crystal.StoreData()` does not save the storage points of objects in a `Serializable` collection. They have their own automatic saves, and `control.Store()` includes them.
 - `crystal.StoreData()` and `point.StoreData()` do not write the journal and the metadata of the storage, which is needed to find the files of storage points. After a crash, new data of a storage point can therefore be missing. Call `control.Store()` if everything must be on the disk.
 
 ### Shutdown
@@ -461,7 +464,7 @@ builder.ConfigureCrystal(context =>
 - A single change of more than 16 KB is not journaled, and an error is logged. It is saved with the next snapshot. Keep large objects in [storage points](#storage-points).
 - **The journal is limited to 256 MB.** The oldest files are deleted, but only after all changes in them have been saved in snapshots and storage files. If necessary, data is saved earlier than usual.
 - To set another limit, use `new SimpleJournalConfiguration(directory, journalCapacityInMBs: 1024)`. 256 is the minimum, and `int.MaxValue` keeps all files. A backup of the journal has the same limit.
-- The journal can exceed the limit while data cannot be saved, for example because a storage point stays locked. A warning is logged if the journal becomes twice as large.
+- The journal can exceed the limit while data cannot be saved, for example because a storage point stays locked after a change. A warning is logged if the journal becomes twice as large.
 - After a crash, crystals that are created at run time are restored when they are loaded. Load them before the next clean shutdown. Until then, the files with their changes are not deleted.
 
 ## Storage points
@@ -497,7 +500,7 @@ context.AddCrystal<Document>(new CrystalConfiguration(new LocalFileConfiguration
 });
 ```
 
-Several crystals can use the same storage directory. Use the same settings for it in all of them. Without a `StorageConfiguration`, the data is saved as part of the crystal, and is moved to its own file when a storage is configured later.
+Several crystals can use the same storage directory. Use the same settings for it in all of them. Without a `StorageConfiguration`, the data is saved as part of the crystal, and is moved to its own file when a storage is configured later. In this case, call `await control.Store()` directly after the first start: if the application crashes while the data is being moved in the background, it can be lost.
 
 ### Reading and changing
 
@@ -616,24 +619,29 @@ await users.Delete(1);
 | --- | --- |
 | The latest snapshot is missing or damaged | Loads an older snapshot or the backup, and applies the journal. |
 | No snapshot can be used | Creates new data with default values, and saves it. |
-| The file exists but cannot be read, for example because it is locked | Returns a failure. The file is not replaced, and `PrepareAndLoad` can be called again. |
+| A file exists but cannot be read, for example because another program locks it | Returns a failure. Nothing is replaced or lost, and `PrepareAndLoad` can be called again. This also applies to journal files that are required. |
 | The backup is newer than the main file | Loads the backup. |
 | The previous shutdown was not clean | Applies the journal to the snapshots. |
 | The file of a storage point is missing or damaged | Restores it from the backup, or from an older version and the journal. |
 
 The changes since an older version can only be applied if the [journal](#journal) still contains all of them. Otherwise, the older version is used as it is, and an error is logged.
 
-If a journal file cannot be read after a crash, for example because another program locks it, `PrepareAndLoad` returns `Success`, but the changes in this file are lost, and an error is logged.
+If a journal file is damaged, the changes in it are lost, and also the later changes of the data that depend on them. An error is logged. If a journal file can never be read, delete it to make the start possible: the changes that had not been saved are then lost.
 
 **Snapshots that are damaged or cannot be deserialized are deleted.** Copy the files before you change a data type in an incompatible way, for example the type of a member.
+
+**Unlisted storage files are deleted after a crash.** If the application crashes while a storage point is being saved, a new file can remain that is not listed in the metadata of the storage. The background task finds and deletes such files after the next start, also in the backup.
+
+- Files that were written shortly before the start are kept until the start after the next crash. The limit is `SaveDelay` plus about one minute.
+- If the metadata of a storage or the journal has been lost, unlisted files can contain the latest data, so nothing is deleted. The file `KeepUnlistedFiles.txt` in the storage directory shows this. Delete it if you do not need the unlisted files.
+- To restore a storage from your own copy, restore the whole directory. The metadata does not match newer or older files.
 
 This is the behavior of `PrepareAndLoad(useQuery: false)`, which never waits for input. With `useQuery: true` (the default), CrystalData asks the registered `ICrystalDataQuery` in some cases. The default implementation asks on the **console**, so use `false` or your own query in services and tests.
 
 | Method of `ICrystalDataQuery` | Called if |
 | --- | --- |
-| `FailedToLoad` | A file cannot be read, or a crystal with `RequiredForLoading = true` was saved before, but no valid data is found. `Continue` creates new data. `Abort` lets `PrepareAndLoad` fail. |
+| `FailedToLoad` | A snapshot cannot be read, or a crystal with `RequiredForLoading = true` was saved before, but no valid data is found. `Continue` creates new data. `Abort` lets `PrepareAndLoad` fail. |
 | `LoadBackup` | The backup is newer than the main file. |
-| `NoSupplementFile`, `InconsistentJournal` | Not called at present. |
 
 **To make sure that valuable data is never replaced with default values**, combine three settings:
 
@@ -664,12 +672,6 @@ public class AbortQuery : ICrystalDataQuery
 
     public Task<YesOrNo> LoadBackup(string path)
         => Task.FromResult(YesOrNo.Yes);
-
-    public Task<AbortOrContinue> NoSupplementFile()
-        => Task.FromResult(AbortOrContinue.Continue);
-
-    public Task<AbortOrContinue> InconsistentJournal(string path)
-        => Task.FromResult(AbortOrContinue.Continue);
 }
 ```
 
@@ -794,7 +796,7 @@ Most methods return a `CrystalResult`. Check it with `IsSuccess()` or `IsFailure
 | Exception | Thrown by |
 | --- | --- |
 | `InvalidOperationException` | Access to data before `PrepareAndLoad`, access to a type that is not registered, and `PinData` of a deleted storage point |
-| `IOException` | `Store`, `StoreAndRelease`, `StoreAndRip`, and `LoadAllCrystals` if something fails; `crystal.Data` if the data cannot be loaded; `TryGet`, `TryLock`, and `StoreData` of a storage point if its file cannot be read or written |
+| `IOException` | `Store`, `StoreAndRelease`, `StoreAndRip`, and `LoadAllCrystals` if something fails; `crystal.Data` if the data cannot be loaded; `TryGet`, `TryLock`, and `StoreData` of a storage point if a file cannot be read or written |
 | `OperationCanceledException` | Methods with a cancellation token |
 
 ## Cautions
@@ -808,7 +810,7 @@ Most methods return a `CrystalResult`. Check it with `IsSuccess()` or `IsFailure
 | Forgetting `Structural = true` or `partial` properties | Changes are saved only every hour, and not journaled | Use structural types and generated properties |
 | Changing a list in place: `data.List.Add(x)` | The change is not detected | See [Classes](#classes) |
 | Awaiting a save in a scope or in a lock of the same data | The save never completes | Save after the scope |
-| Keeping a scope for a long time | The automatic saves of all data wait for it | Dispose the scope as soon as possible |
+| Keeping a scope for a long time | The changes of this data are not saved, and `Store` waits for it | Dispose the scope as soon as possible |
 | Not checking `scope.IsValid` | `scope.Data` is null, for example after a timeout | `if (scope.IsValid)` |
 | Keeping the data of a storage point after the scope | Later changes are not saved | Lock the point again |
 | Using a derived storage point without a `StorageConfiguration` | The data is not saved | Configure a storage |
@@ -877,6 +879,8 @@ builder.Configure(context =>
     });
 });
 ```
+
+The messages are in English. To get them in Japanese, call `HashedString.TrySetCurrentCulture("ja")` (namespace `Tinyhand`) after `Build()`.
 
 ### NativeAOT
 

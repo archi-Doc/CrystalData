@@ -1,6 +1,7 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
 using CrystalData.Internal;
+using CrystalData.Journal;
 using Tinyhand.IO;
 
 namespace CrystalData;
@@ -36,9 +37,25 @@ public static class JournalExtensions
     /// <param name="pointId">The identifier of a storage point, or 0 for the data of a crystal.</param>
     /// <returns>The restored object, which can be a different instance, or <see langword="null"/> if the journal could not be read or applied.</returns>
     public static async Task<object?> RestoreData(this IJournal journal, ulong startPosition, ulong upperLimit, object? originalData, uint typeIdentifier, uint plane, ulong pointId = 0)
+        => (await TryRestoreData(journal, startPosition, upperLimit, originalData, typeIdentifier, plane, pointId).ConfigureAwait(false)).Data;
+
+    /// <summary>
+    /// Applies the records between two positions to an object, and distinguishes lost records from records that may be readable later.
+    /// </summary>
+    /// <param name="journal">The journal.</param>
+    /// <param name="startPosition">The position of the first record. If it is 0, no record is applied.</param>
+    /// <param name="upperLimit">The position after the last record, or 0 for all records.</param>
+    /// <param name="originalData">The object. It is changed directly, also if a later record cannot be read.</param>
+    /// <param name="typeIdentifier">The identifier of the type.</param>
+    /// <param name="plane">The number that identifies the crystal in the journal.</param>
+    /// <param name="pointId">The identifier of a storage point, or 0 for the data of a crystal.</param>
+    /// <returns>
+    /// <see cref="CrystalResult.Success"/> and the restored object; otherwise, the reason and <see langword="null"/>.
+    /// If the reason is <see cref="CrystalExtensions.IsUnreadable(CrystalResult)"/>, the older data must not be used instead: load it again later, and restore it.
+    /// </returns>
+    internal static async Task<(CrystalResult Result, object? Data)> TryRestoreData(this IJournal journal, ulong startPosition, ulong upperLimit, object? originalData, uint typeIdentifier, uint plane, ulong pointId = 0)
     {
         var data = originalData;
-        var result = true;
         if (upperLimit <= 0)
         {
             upperLimit = journal.GetCurrentPosition();
@@ -46,15 +63,18 @@ public static class JournalExtensions
 
         while (startPosition != 0 && startPosition < upperLimit)
         {
-            var journalResult = await journal.ReadJournalAsync(startPosition).ConfigureAwait(false);
+            var journalResult = await ReadBooks(journal, startPosition).ConfigureAwait(false);
             try
             {
-                if (journalResult.NextPosition <= startPosition ||
-                    journalResult.NextPosition - startPosition != (ulong)journalResult.Data.Length ||
+                if (journalResult.Result.IsFailure())
+                {
+                    return (journalResult.Result, default);
+                }
+                else if (journalResult.Position <= startPosition ||
+                    journalResult.Position - startPosition != (ulong)journalResult.Data.Length ||
                     !RestoreFromMemory(startPosition, upperLimit, journalResult.Data.Memory, ref data, typeIdentifier, plane, pointId))
                 {
-                    result = false;
-                    break;
+                    return (CrystalResult.CorruptedData, default);
                 }
             }
             finally
@@ -62,21 +82,25 @@ public static class JournalExtensions
                 journalResult.Data.Return();
             }
 
-            if (journalResult.NextPosition >= upperLimit)
+            if (journalResult.Position >= upperLimit)
             {
                 break;
             }
 
-            startPosition = journalResult.NextPosition;
+            startPosition = journalResult.Position;
         }
 
-        if (result)
+        return (CrystalResult.Success, data);
+
+        static async Task<SimpleJournal.ReadResult> ReadBooks(IJournal journal, ulong position)
         {
-            return data;
-        }
-        else
-        {
-            return null;
+            if (journal is SimpleJournal simpleJournal)
+            {
+                return await simpleJournal.ReadBooks(position).ConfigureAwait(false);
+            }
+
+            var result = await journal.ReadJournalAsync(position).ConfigureAwait(false);
+            return new(result.NextPosition == 0 ? CrystalResult.NotFound : CrystalResult.Success, result.NextPosition, result.Data);
         }
     }
 

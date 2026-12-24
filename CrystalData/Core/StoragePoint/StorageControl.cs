@@ -5,6 +5,7 @@
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.ExceptionServices;
 using Arc;
 using CrystalData.Internal;
 using Tinyhand.IO;
@@ -18,6 +19,7 @@ public partial class StorageControl : IPersistable
 {
     private const int MinimumDataSize = 256;
     private const int IntervalInMilliseconds = 100;
+    private const int LockTimeoutInMilliseconds = 100; // The time that the background task waits for locked objects, once per second.
 
     /// <summary>
     /// Represents the disabled storage control.
@@ -58,11 +60,6 @@ public partial class StorageControl : IPersistable
     /// Gets the memory usage in bytes above which data is released. Set it with <see cref="CrystalOptions.MemoryUsageLimit"/>.
     /// </summary>
     public long MemoryUsageLimit { get; private set; } = CrystalOptions.DefaultMemoryUsageLimit;
-
-    /// <summary>
-    /// Gets the interval of the periodic saves. Set it with <see cref="CrystalOptions.SaveInterval"/>.
-    /// </summary>
-    public TimeSpan SaveInterval { get; private set; } = CrystalOptions.DefaultSaveInterval;
 
     /// <summary>
     /// Gets the estimated size of the data of all storage points in memory, in bytes. Pinned data is not included.
@@ -149,7 +146,6 @@ public partial class StorageControl : IPersistable
         this.CrystalControl = crystalControl;
         this.Logger = crystalControl.LogUnit.RootLogService.GetLogger<StorageControl>();
         this.MemoryUsageLimit = crystalControl.Options.MemoryUsageLimit;
-        this.SaveInterval = crystalControl.Options.SaveInterval;
 
         this.unitState = UnitState.Active;
     }
@@ -191,21 +187,49 @@ public partial class StorageControl : IPersistable
         return CrystalResult.Success;
     }
 
+    /// <summary>
+    /// Saves all objects in memory. Locked objects are saved last, and an object that cannot be saved does not prevent the others from being saved.
+    /// </summary>
+    /// <param name="cancellationToken">A token to cancel the operation, including the wait for locked objects.</param>
+    /// <returns>A task that represents the operation.</returns>
+    /// <exception cref="IOException">Some objects could not be saved.</exception>
     internal async Task StoreObjects(CancellationToken cancellationToken)
     {
-        var list = this.CreateOnMemoryList();
-        foreach (var x in list)
+        ExceptionDispatchInfo? exception = default;
+        List<StorageObject>? lockedObjects = default;
+        foreach (var x in this.CreateList())
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await x.StoreData(StoreMode.StoreOnly).ConfigureAwait(false);
+            try
+            {
+                if (await x.TryStoreData(false).ConfigureAwait(false) == CrystalResult.NotStarted)
+                {
+                    (lockedObjects ??= new()).Add(x);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                exception ??= ExceptionDispatchInfo.Capture(ex);
+            }
         }
 
-        list = this.CreatePinnedList();
-        foreach (var x in list)
+        if (lockedObjects is not null)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            await x.StoreData(StoreMode.StoreOnly).ConfigureAwait(false);
+            foreach (var x in lockedObjects)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    await x.StoreData(StoreMode.StoreOnly).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    exception ??= ExceptionDispatchInfo.Capture(ex);
+                }
+            }
         }
+
+        exception?.Throw();
     }
 
     internal async Task ReleaseObjects(CancellationToken cancellationToken)
@@ -220,14 +244,19 @@ public partial class StorageControl : IPersistable
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var hasObjects = false;
             list = this.CreateOnMemoryList();
             foreach (var x in list)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                await x.StoreData(StoreMode.TryRelease).ConfigureAwait(false);
+                if (x.IsReplayed)
+                {// Otherwise, the data is kept until the journal can be read.
+                    hasObjects = true;
+                    await x.StoreData(StoreMode.TryRelease).ConfigureAwait(false);
+                }
             }
 
-            if (this.onMemoryHead is null)
+            if (!hasObjects || this.onMemoryHead is null)
             {// No storage objects to release.
                 return;
             }
@@ -551,10 +580,18 @@ public partial class StorageControl : IPersistable
         }*/
     }
 
+    /// <summary>
+    /// Saves the objects whose save delay has elapsed. Locked objects are tried again in the next second, so they do not delay the others.
+    /// </summary>
+    /// <param name="tempArray">The array that receives the objects of a batch.</param>
+    /// <param name="crystalControl">The control.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns><see langword="true"/> if there were objects to be saved.</returns>
     internal async Task<bool> ProcessSaveQueue(StorageObject[] tempArray, CrystalControl crystalControl, CancellationToken cancellationToken)
     {
         var threshold = crystalControl.SystemTimeInSeconds - crystalControl.DefaultSaveDelaySeconds;
         var result = false;
+        List<Task>? lockedObjects = default;
         while (true)
         {
             var count = 0;
@@ -584,18 +621,9 @@ public partial class StorageControl : IPersistable
 
             for (var i = 0; i < count; i++)
             {
-                var node = tempArray[i];
-                try
-                {
-                    if (!await node.StoreData(node.IsReleaseSuspended ? StoreMode.TryRelease : StoreMode.StoreOnly, true).ConfigureAwait(false))
-                    {
-                        this.AddToSaveQueue(node, node.IsReleaseSuspended);
-                    }
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {// Keep the background task running (it would stop saving and releasing everything).
-                    this.AddToSaveQueue(node);
-                    this.Logger?.GetWriter(LogLevel.Error)?.Write($"Queued storage save failed: {ex.Message}");
+                if (!await TryStore(tempArray[i], TimeSpan.Zero).ConfigureAwait(false))
+                {// The object may be locked by many users one after another, so a short wait is necessary to save it at some time.
+                    (lockedObjects ??= new()).Add(WaitAndStore(tempArray[i]));
                 }
             }
 
@@ -606,7 +634,40 @@ public partial class StorageControl : IPersistable
             }
         }
 
+        if (lockedObjects is not null)
+        {
+            await Task.WhenAll(lockedObjects).ConfigureAwait(false);
+        }
+
         return result;
+
+        async Task<bool> TryStore(StorageObject node, TimeSpan timeout)
+        {// Returns false if the object is locked.
+            try
+            {
+                var storeResult = await node.TryStoreData(true, timeout, cancellationToken).ConfigureAwait(false);
+                if (storeResult == CrystalResult.DataIsLocked)
+                {
+                    this.AddToSaveQueue(node, node.IsReleaseSuspended);
+                }
+
+                return storeResult != CrystalResult.NotStarted;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {// Keep the background task running (it would stop saving and releasing everything).
+                this.AddToSaveQueue(node);
+                this.Logger?.GetWriter(LogLevel.Error)?.Write($"Queued storage save failed: {ex.Message}");
+                return true;
+            }
+        }
+
+        async Task WaitAndStore(StorageObject node)
+        {
+            if (!await TryStore(node, TimeSpan.FromMilliseconds(LockTimeoutInMilliseconds)).ConfigureAwait(false))
+            {
+                this.AddToSaveQueue(node, true);
+            }
+        }
     }
 
     /// <summary>
@@ -754,6 +815,14 @@ public partial class StorageControl : IPersistable
         }
 
         return fileIdToDelete;
+    }
+
+    private static void AddToList(List<StorageObject> list, StorageObject? head)
+    {
+        for (var node = head; node is not null; node = node.onMemoryNext == head ? null : node.onMemoryNext)
+        {
+            list.Add(node);
+        }
     }
 
     private void DeleteObsoleteFile(StorageObject storageObject, ulong fileId)
@@ -944,51 +1013,41 @@ public partial class StorageControl : IPersistable
         this.onMemoryHead = node;
     }
 
-    private IReadOnlyList<StorageObject> CreateOnMemoryList()
+    /// <summary>
+    /// Gets all objects in memory. The lists are read at once, since an object can be pinned or unpinned at any time.
+    /// </summary>
+    private List<StorageObject> CreateList()
     {
+        List<StorageObject> list = new();
         using (this.lowestLockObject.EnterScope())
         {
-            if (this.onMemoryHead is null)
-            {// No storage objects to release.
-                return Array.Empty<StorageObject>();
-            }
-
-            List<StorageObject> list = new();
-            StorageObject node = this.onMemoryHead;
-            while (true)
-            {
-                list.Add(node);
-                node = node.onMemoryNext!;
-                if (node == this.onMemoryHead)
-                {// Reached back to the head.
-                    break;
-                }
-            }
-
-            return list;
+            AddToList(list, this.onMemoryHead);
+            AddToList(list, this.pinnedHead);
         }
+
+        return list;
     }
 
-    private IReadOnlyList<StorageObject> CreatePinnedList()
+    private List<StorageObject> CreateOnMemoryList()
     {
+        List<StorageObject> list = new();
         using (this.lowestLockObject.EnterScope())
         {
-            var node = this.pinnedHead;
-            if (node is null)
-            {
-                return Array.Empty<StorageObject>();
-            }
-
-            List<StorageObject> list = new();
-            do
-            {
-                list.Add(node);
-                node = node.onMemoryNext!;
-            }
-            while (node != this.pinnedHead);
-
-            return list;
+            AddToList(list, this.onMemoryHead);
         }
+
+        return list;
+    }
+
+    private List<StorageObject> CreatePinnedList()
+    {
+        List<StorageObject> list = new();
+        using (this.lowestLockObject.EnterScope())
+        {
+            AddToList(list, this.pinnedHead);
+        }
+
+        return list;
     }
 
     internal void PinObject(StorageObject node)

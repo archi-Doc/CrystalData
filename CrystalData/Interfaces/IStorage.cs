@@ -116,6 +116,13 @@ public interface IStorage : IPersistable
         => this.DeleteAndForget(ref fileId);
 
     /// <summary>
+    /// Prevents the files that are not listed in the metadata from being deleted, since the metadata does not match the files, or some data has been lost.
+    /// </summary>
+    /// <returns>A task that represents the operation.</returns>
+    internal Task KeepUnlistedFiles()
+        => Task.CompletedTask;
+
+    /// <summary>
     /// Deletes the obsolete files that are not referenced once the journal has been saved.
     /// </summary>
     /// <param name="journalPosition">The records before this position have been saved.</param>

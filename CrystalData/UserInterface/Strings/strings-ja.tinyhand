@@ -1,6 +1,56 @@
-// identifier = "string" /* null: Use the default value. */
+// identifier="string" /* null: Use the default value. */
 
-CrystalDataQueryDefault = {
-    NoSupplementFile = "Supplementファイルが見つかりません"
-    NoSupplementFileQuery = "強制的に起動しますか？ (初回起動の場合は 'y' を入力してください)"
-}
+CrystalDataQueryDefault=
+  NoSupplementFile="""Supplementファイルが見つかりません。強制的に起動しますか？ (初回起動の場合は 'y' を入力してください)"""
+  InconsistentJournal="データの位置がジャーナルの位置より先に進んでいたため、修正しました '{0}'"
+  LoadError="""ファイル '{0}' を読み込めませんでした ({1})
+新しいデータファイルを作成しますか？"""
+  BackupAhead="""バックアップファイル '{0}' は、メインファイルより新しい状態です。
+バックアップファイルを読み込みますか？"""
+
+CrystalFiler=
+  BackupLoaded="バックアップファイル '{0}' を読み込みました。"
+
+CrystalObject=
+  RestoreSuccess="最新のデータは失われていましたが、ジャーナルから復元しました。"
+  RestoreFailure="最新のデータが失われており、ジャーナルから復元できませんでした。"
+
+Journal=
+  Corrupted="ジャーナルファイルが破損しているため、読み込みを中止しました。"
+  Restored="ジャーナルファイルからデータを復元しました: {0}"
+  ReadFailure="ジャーナルファイルを読み込みましたが、データを完全には復元できませんでした。"
+  Unreadable="最新のデータの復元に必要なジャーナルファイルを読み込めません: {0}"
+  Lost="最新のデータの復元に必要なジャーナルファイルが失われています: {0}"
+  NotSaved="ジャーナルが容量の上限を超えています。古いジャーナルファイルには未保存の変更が含まれるため、削除できません: {0}"
+  NotLoaded="ジャーナルが容量の上限を超えています。古いジャーナルファイルには、前回の異常終了後に読み込まれていないデータの変更が含まれるため、削除できません。"
+
+LocalFiler=
+  FailedToAccess="ディレクトリ '{0}' のファイルにアクセスできませんでした"
+
+S3Filer=
+  NoAccessKey="バケット '{0}' のアクセスキーがありません"
+  FailedToAccess="バケット '{0}/{1}' のファイルにアクセスできませんでした"
+
+TestJournal=
+  LoadingFailure="読み込めませんでした: {0}"
+  DeserializationFailure="デシリアライズできませんでした: {0}"
+  Success="ジャーナルテスト: 成功, Waypoint: {0}"
+  Failure="ジャーナルテスト: 失敗, Waypoint: {0}"
+  StorageFailure="ジャーナルテスト: 失敗, Storage point: {0}"
+
+Unload=
+  ForceUnloaded="強制的にアンロードしました: {0}"
+  Unloaded="アンロードしました: {0}"
+  Locked="ロックされています: {0}"
+
+CrystalSupplement=
+  LoadSuccess="{0} を読み込みました"
+  LoadFailure="{0} を読み込めませんでした"
+  RipSuccess="前回の終了時にデータは正常に保存されたため、ジャーナルの読み込みを省略します。"
+  RipFailure="前回は正常に終了しなかったため、ジャーナルを読み込みます。"
+
+StorageControl=
+  StorageReconstructed="ストレージのデータは失われていましたが、ジャーナルから復元しました {{ {0} }}"
+  StorageNotReconstructed="ストレージのデータが失われており、ジャーナルから復元できませんでした {{ {0} }}"
+  UnlistedFilesDeleted="ストレージのディレクトリ '{0}' にある不要なファイルを削除しました: {1}"
+  UnlistedFilesKept="ストレージのディレクトリ '{0}' に、管理情報に含まれていないファイルがある可能性があります。該当するファイルは削除せずに残します。"
