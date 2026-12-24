@@ -100,6 +100,20 @@ public sealed partial class CrystalSupplement
         [Key(1)]
         private PlaneItem.GoshujinClass planeItems = new();
 
+        [Key(2)]
+        private ulong obsoleteJournalPosition;
+
+        public ulong ObsoleteJournalPosition
+        {
+            get
+            {
+                using (this.lockObject.EnterScope())
+                {
+                    return this.obsoleteJournalPosition;
+                }
+            }
+        }
+
         #endregion
 
         public void ReportStored<TData>(FileConfiguration fileConfiguration, ulong journalPosition)
@@ -235,11 +249,20 @@ public sealed partial class CrystalSupplement
             return leadingJournalPosition;
         }
 
+        public void SetObsoletePosition(ulong journalPosition)
+        {
+            using (this.lockObject.EnterScope())
+            {
+                this.obsoleteJournalPosition = Arc.BaseHelper.CircularMax(this.obsoleteJournalPosition, journalPosition);
+            }
+        }
+
         public bool LimitLeadingPosition(ulong journalPosition)
         {
             var isLimited = false;
             using (this.lockObject.EnterScope())
             {
+                Limit(ref this.obsoleteJournalPosition);
                 foreach (var x in this.planeItems)
                 {
                     Limit(ref x.LeadingJournalPosition0);
@@ -282,6 +305,12 @@ public sealed partial class CrystalSupplement
     /// Gets a value indicating whether the supplement file was found and loaded.
     /// </summary>
     public bool IsSupplementLoaded { get; private set; }
+
+    /// <summary>
+    /// Gets the journal position before which all records are obsolete, or 0 if it is unknown.<br/>
+    /// The changes before this position are included in the latest snapshots and storage files, so the journal files that contain them may have been deleted.
+    /// </summary>
+    internal ulong ObsoleteJournalPosition => this.data.ObsoleteJournalPosition;
 
     #endregion
 
@@ -327,6 +356,14 @@ public sealed partial class CrystalSupplement
     /// <returns>The later one of the specified position and the position of the waypoint.</returns>
     public ulong SetLeadingJournalPosition(ref Waypoint waypoint, ulong leadingJournalPosition)
         => this.data.SetLeadingPosition(ref waypoint, leadingJournalPosition);
+
+    /// <summary>
+    /// Records that all changes before a journal position are included in the latest snapshots and storage files.<br/>
+    /// The supplement must be saved before the journal files are deleted.
+    /// </summary>
+    /// <param name="journalPosition">The journal position. It has no effect if it is earlier than the recorded position.</param>
+    internal void SetObsoleteJournalPosition(ulong journalPosition)
+        => this.data.SetObsoletePosition(journalPosition);
 
     /// <summary>
     /// Limits the leading positions to the current position of a journal that has lost its latest records.<br/>

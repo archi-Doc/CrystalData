@@ -34,6 +34,8 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
     private IStorage? storage;
     private Waypoint waypoint;
     private ulong leadingJournalPosition;
+    private ulong requiredJournalPosition; // Volatile
+    private bool isOutdated; // Whether a snapshot newer than the loaded one has been lost.
     private CrystalConfiguration originalCrystalConfiguration;
     private CrystalConfiguration crystalConfiguration;
     private int saveIntervalInSeconds = MinimumSaveIntervalInSeconds;
@@ -118,6 +120,12 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
         set => this.leadingJournalPosition = Arc.BaseHelper.CircularMax(this.leadingJournalPosition, value);
     }
 
+    public ulong RequiredJournalPosition => Volatile.Read(ref this.requiredJournalPosition);
+
+    public bool IsOutdated => this.isOutdated;
+
+    bool ICrystalInternal.IsMetadata => IsMetadata;
+
     IStructuralRoot? IStructuralObject.StructuralRoot { get; set; }
 
     IStructuralObject? IStructuralObject.StructuralParent { get; set; } = null;
@@ -152,6 +160,8 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
                 : configuration;
             this.PrepareCrystalConfiguration();
             this.requiresSave = this.data is not null;
+            this.leadingJournalPosition = 0; // The position belongs to the previous file.
+            this.isOutdated = false;
             this.crystalFiler = null;
             this.storage = null;
             this.State = CrystalState.Initial;
@@ -167,6 +177,8 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
             this.originalCrystalConfiguration = this.originalCrystalConfiguration with { FileConfiguration = configuration, };
             this.PrepareCrystalConfiguration();
             this.requiresSave = this.data is not null;
+            this.leadingJournalPosition = 0; // The position belongs to the previous file.
+            this.isOutdated = false;
             this.crystalFiler = null;
             this.State = CrystalState.Initial;
         }
@@ -246,6 +258,7 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
 
             // Journal/Waypoint
             this.waypoint = default;
+            this.SetRequiredJournalPosition(default, 0);
 
             // Clear
             TinyhandSerializer.DeserializeObject(TinyhandSerializer.SerializeObject(TinyhandSerializer.ReconstructObject<TData>()), ref this.data);
@@ -280,6 +293,16 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
         {
             this.storage = storage;
         }
+    }
+
+    void ICrystalInternal.RequestSave(bool isRequired)
+    {
+        if (isRequired)
+        {
+            this.requiresSave = true;
+        }
+
+        this.SetTimeForDataSaving(0);
     }
 
     #endregion
@@ -441,6 +464,7 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
             using (this.semaphore.EnterScope())
             {// Update waypoint and plane position.
                 this.waypoint = newWaypoint;
+                this.isOutdated = false;
                 this.LeadingJournalPosition =
                 this.CrystalControl.CrystalSupplement.SetLeadingJournalPosition(ref newWaypoint, startingPosition);
                 if (storeMode != StoreMode.StoreOnly)
@@ -448,6 +472,8 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
                     this.data = null;
                     this.State = CrystalState.Initial;
                 }
+
+                this.SetRequiredJournalPosition(this.data, startingPosition);
             }
 
             // this.SetTimeForDataSaving(this.CrystalConfiguration.SaveInterval);
@@ -462,12 +488,15 @@ Exit:
             this.CrystalControl.CrystalSupplement.ReportStored<TData>(this.CrystalConfiguration.FileConfiguration, currentWaypoint.JournalPosition);
             using (this.semaphore.EnterScope())
             {
+                this.isOutdated = false;
                 this.LeadingJournalPosition = this.CrystalControl.CrystalSupplement.SetLeadingJournalPosition(ref currentWaypoint, startingPosition);
                 if (storeMode != StoreMode.StoreOnly)
                 {// Unload
                     this.data = null;
                     this.State = CrystalState.Initial;
                 }
+
+                this.SetRequiredJournalPosition(this.data, startingPosition);
             }
 
             // this.SetTimeForDataSaving(this.CrystalConfiguration.SaveInterval);
@@ -590,6 +619,11 @@ Exit:
                 else if (i == waypoints.Length - 1)
                 {
                     break;
+                }
+                else if (journal.IsDeleted(waypoints[i].JournalPosition))
+                {// The records have been deleted because of the capacity, so the next snapshot cannot be compared.
+                    previousObject = default;
+                    continue;
                 }
 
                 // Read journal [waypoints[i].JournalPosition, waypoints[i + 1].JournalPosition)
@@ -879,6 +913,7 @@ Exit:
         {// Loaded
             this.waypoint = loadResult.Waypoint;
             this.LeadingJournalPosition = this.CrystalControl.CrystalSupplement.GetLeadingJournalPosition(ref this.waypoint);
+            this.SetRequiredJournalPosition(data, this.GetLoadedJournalPosition());
             if (this.CrystalConfiguration.HasHistoryFiles)
             {
                 if (this.waypoint.IsValid)
@@ -927,6 +962,7 @@ Exit:
         // param.RegisterConfiguration(configuration.FileConfiguration, out var newlyRegistered);
 
         // Load data (the hash is checked by CrystalFiler)
+        var latestWaypoint = this.crystalFiler!.GetLatestWaypoint(); // The snapshots that cannot be used are deleted by LoadLatest().
         var data = await this.crystalFiler!.LoadLatest<TData>(param, configuration.SaveFormat, singletonData).ConfigureAwait(false);
         if (data.Result.IsFailure)
         {
@@ -944,11 +980,17 @@ Exit:
             return (CrystalResult.Success, default, default); // New
         }
 
+        if (data.Waypoint < latestWaypoint ||
+            data.Waypoint.JournalPosition.CircularCompareTo(storedJournalPosition) < 0)
+        {
+            this.isOutdated = true;
+        }
+
         var deserializedData = data.Result.Data;
         var storageMap = deserializedData as StorageMap;
-        if (this.CrystalControl.Journal is { } journal &&
+        if (this.isOutdated &&
+            this.CrystalControl.Journal is { } journal &&
             data.Waypoint.IsValid &&
-            data.Waypoint.JournalPosition.CircularCompareTo(storedJournalPosition) < 0 &&
             (storageMap is null || !this.CrystalControl.RequiresReplay))
         {// Data loaded but not up-to-date, attempt to rebuild using the Journal (the changes in storage objects are restored only by CrystalControl.ReadJournal()).
             storageMap?.Storage = this.storage!; // To obtain storage.NumberOfHistoryFiles.
@@ -963,6 +1005,10 @@ Exit:
             else
             {
                 this.CrystalControl.LogUnit.RootLogService.GetLogger<TData>().GetWriter(LogLevel.Error)?.Write(CrystalDataHashed.CrystalObject.RestoreFailure);
+                if (!IsMetadata)
+                {// Later changes can be restored only if there is a snapshot that follows the lost records.
+                    ((ICrystalInternal)this).RequestSave(true);
+                }
             }
         }
 
@@ -1015,7 +1061,9 @@ Exit:
             rentMemory.Return(); // The journal has advanced since the data was serialized.
         }
 
+        this.isOutdated = false;
         this.LeadingJournalPosition = this.waypoint.JournalPosition;
+        this.SetRequiredJournalPosition(this.data, this.waypoint.JournalPosition);
 
         // Save immediately to fix the waypoint.
         this.initialSaveTask = SaveAndReturn(this.crystalFiler, rentMemory.ReadOnly, this.waypoint);
@@ -1036,6 +1084,41 @@ Exit:
                 memory.Return();
             }
         }
+    }
+
+    /// <summary>
+    /// Gets the journal position from which the records are necessary to restore the loaded data after a crash.
+    /// </summary>
+    private ulong GetLoadedJournalPosition()
+    {
+        if (this.isOutdated)
+        {// The data may have been restored from the journal, but is not saved yet.
+            return this.waypoint.JournalPosition;
+        }
+        else if (this.CrystalControl.RequiresReplay)
+        {
+            return this.LeadingJournalPosition;
+        }
+        else
+        {// The previous shutdown was clean.
+            return Arc.BaseHelper.CircularMax(this.LeadingJournalPosition, this.CrystalControl.CrystalSupplement.ObsoleteJournalPosition);
+        }
+    }
+
+    private void SetRequiredJournalPosition(TData? data, ulong journalPosition)
+    {
+        if (data is not IStructuralObject ||
+            this.CrystalControl.Journal is null ||
+            this.CrystalConfiguration is not { HasHistoryFiles: true, IsVolatile: false, })
+        {// The data is not in memory, or its changes are not recorded.
+            journalPosition = 0;
+        }
+        else if (data is StorageMap { UnsavedPosition: not 0, } storageMap)
+        {// Some storage objects were not saved when the map was saved.
+            journalPosition = Arc.BaseHelper.CircularMin(journalPosition, storageMap.UnsavedPosition);
+        }
+
+        Volatile.Write(ref this.requiredJournalPosition, journalPosition);
     }
 
     private async Task<(CrystalResult Result, Waypoint Waypoint)> SaveWayback(TData data, ulong journalPosition, uint plane)

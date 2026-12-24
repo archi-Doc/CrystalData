@@ -5,6 +5,7 @@
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using Arc;
 using CrystalData.Internal;
 using Tinyhand.IO;
 
@@ -659,6 +660,36 @@ public partial class StorageControl : IPersistable
             if (isUrgent)
             {
                 this.saveQueueHead = node;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Requests the background task to save the objects that have unsaved changes before a journal position.
+    /// </summary>
+    /// <param name="storageMap">The map of the objects.</param>
+    /// <param name="journalPosition">The journal position.</param>
+    /// <param name="unloadedObjects">Receives the objects whose data could not be loaded when the journal was replayed. They must be loaded first.</param>
+    internal void RequestSave(StorageMap storageMap, ulong journalPosition, ref List<StorageObject>? unloadedObjects)
+    {
+        using (this.lowestLockObject.EnterScope())
+        {
+            foreach (var x in storageMap.StorageObjects)
+            {
+                var unsavedPosition = x.UnsavedPosition;
+                if (unsavedPosition == 0 || unsavedPosition.CircularCompareTo(journalPosition) >= 0)
+                {
+                    continue;
+                }
+
+                if (x.HasData)
+                {
+                    this.AddToSaveQueue(x, true);
+                }
+                else
+                {
+                    (unloadedObjects ??= new()).Add(x);
+                }
             }
         }
     }

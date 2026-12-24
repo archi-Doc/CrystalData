@@ -7,7 +7,7 @@ namespace CrystalData;
 /// </summary>
 /// <remarks>
 /// One journal is used for all crystals. A crystal uses it if its data type is structural, <see cref="CrystalConfiguration.NumberOfHistoryFiles"/> is 1 or more, and <see cref="CrystalConfiguration.IsVolatile"/> is <see langword="false"/>.<br/>
-/// <b>Journal files are never deleted.</b> To free the space, delete the directory after a clean shutdown, while the application is not running.
+/// The size is limited: the oldest files are deleted after their changes have been saved, see <see cref="JournalCapacityInMBs"/>.
 /// </remarks>
 /// <example>
 /// <code>
@@ -39,7 +39,7 @@ public partial record SimpleJournalConfiguration : JournalConfiguration
     /// Initializes a new instance of the <see cref="SimpleJournalConfiguration"/> class.
     /// </summary>
     /// <param name="directoryConfiguration">The directory of the journal. Use it only for the journal.</param>
-    /// <param name="journalCapacityInMBs">The capacity in megabytes. It has no effect at present. The minimum is 256.</param>
+    /// <param name="journalCapacityInMBs">The maximum size in megabytes, see <see cref="JournalCapacityInMBs"/>. The minimum is 256.</param>
     /// <param name="saveIntervalInMilliseconds">The time between the writes to the files. The minimum is 1,000.</param>
     public SimpleJournalConfiguration(DirectoryConfiguration directoryConfiguration, int journalCapacityInMBs = DefaultJournalCapacityInMBs, int saveIntervalInMilliseconds = DefaultSaveIntervalInMilliseconds)
         : base()
@@ -68,14 +68,18 @@ public partial record SimpleJournalConfiguration : JournalConfiguration
     /// <summary>
     /// Gets the directory for the second copy of the journal, or <see langword="null"/> to use <see cref="CrystalOptions.DefaultBackupDirectory"/>.
     /// </summary>
-    /// <remarks>At the start, files that are missing in the main directory are copied from the backup.</remarks>
+    /// <remarks>It has the same maximum size as the main directory. At the start, files that are missing in the main directory are copied from the backup.</remarks>
     [MemberNameAsKey]
     public DirectoryConfiguration? BackupDirectoryConfiguration { get; init; }
 
     /// <summary>
-    /// Gets or sets the capacity of the journal in megabytes.
+    /// Gets or sets the maximum size of the journal in megabytes. The default and minimum is 256.
     /// </summary>
-    /// <remarks><b>This value has no effect at present.</b> Journal files are kept until the application deletes them.</remarks>
+    /// <remarks>
+    /// The oldest files are deleted, but only after all changes in them have been saved in snapshots and storage files. If necessary, data is saved earlier than usual. To keep all files, use <see cref="int.MaxValue"/>.<br/>
+    /// The journal can exceed this size while data cannot be saved, for example because a storage point stays locked, and after a crash, until all crystals with journaled changes have been loaded. A warning is logged if the journal becomes twice as large.<br/>
+    /// A damaged snapshot can be rebuilt from an older one only if the journal still contains all changes since then.
+    /// </remarks>
     [MemberNameAsKey]
     public int JournalCapacityInMBs { get; protected set; }
 

@@ -50,6 +50,8 @@ public partial class CrystalControl
                     {// Processes the save queue.
                         delayFlag = false;
                     }
+
+                    await crystalControl.journalLimiter.Process().ConfigureAwait(false);
                 }
 
                 if (delayFlag)

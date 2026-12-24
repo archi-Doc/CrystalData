@@ -87,7 +87,7 @@ public abstract partial record StorageConfiguration
     /// <summary>
     /// Gets the number of versions to keep of each storage point: 1 (default) to 3.
     /// </summary>
-    /// <remarks>With older versions and a journal, a damaged file can be rebuilt.</remarks>
+    /// <remarks>With older versions, a damaged file can be rebuilt as long as the journal contains all changes since then.</remarks>
     [MemberNameAsKey]
     public int NumberOfHistoryFiles { get; init; } = 1;
 }
