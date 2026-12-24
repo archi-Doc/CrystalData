@@ -548,7 +548,7 @@ public sealed class RsCoder
     /// </exception>
     public ReadOnlySpan<byte> GetShard(ReadOnlySpan<byte> encoded, int dataLength, int shardIndex)
     {
-        var shardLength = this.ValidateShardAccess(encoded.Length, dataLength, shardIndex);
+        var shardLength = this.ValidateShardAccess(encoded, dataLength, shardIndex);
         return encoded.Slice(shardIndex * shardLength, shardLength);
     }
 
@@ -567,7 +567,7 @@ public sealed class RsCoder
     /// </exception>
     public Span<byte> GetShard(Span<byte> encoded, int dataLength, int shardIndex)
     {
-        var shardLength = this.ValidateShardAccess(encoded.Length, dataLength, shardIndex);
+        var shardLength = this.ValidateShardAccess(encoded, dataLength, shardIndex);
         return encoded.Slice(shardIndex * shardLength, shardLength);
     }
 
@@ -577,7 +577,7 @@ public sealed class RsCoder
     /// <returns>A string containing the data and parity shard counts.</returns>
     public override string ToString() => $"RsCoder Data: {this.DataShardCount}, Parity: {this.ParityShardCount}";
 
-    private int ValidateShardAccess(int encodedLength, int dataLength, int shardIndex)
+    private int ValidateShardAccess(ReadOnlySpan<byte> encoded, int dataLength, int shardIndex)
     {
         if ((uint)shardIndex >= (uint)this.ShardCount)
         {
@@ -586,9 +586,9 @@ public sealed class RsCoder
 
         var shardLength = this.GetShardLength(dataLength);
         var requiredLength = checked(shardLength * this.ShardCount);
-        if (encodedLength < requiredLength)
+        if (encoded.Length < requiredLength)
         {
-            throw new ArgumentException("The encoded buffer is too small.", nameof(encodedLength));
+            throw new ArgumentException("The encoded buffer is too small.", nameof(encoded));
         }
 
         return shardLength;

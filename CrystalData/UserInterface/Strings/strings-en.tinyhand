@@ -19,9 +19,10 @@ Journal=
   Corrupted="Reading the journal was aborted due to a corrupted journal file."
   Restored="Data has been restored from the journal file: {0}"
   ReadFailure="The journal file was read, but data recovery was unsuccessful."
+  Lost="Journal files required to restore the latest data have been lost: {0}"
 
 LocalFiler=
-  FailedToAccess="Failed to access files in directory '{0}"
+  FailedToAccess="Failed to access files in directory '{0}'"
 
 S3Filer=
   NoAccessKey="No access key for bucket '{0}'"
@@ -32,6 +33,7 @@ TestJournal=
   DeserializationFailure="Could not deserialize: {0}"
   Success="Journal test: Success, Waypoint: {0}"
   Failure="Journal test: Failure, Waypoint: {0}"
+  StorageFailure="Journal test: Failure, Storage point: {0}"
 
 Unload=
   ForceUnloaded="Forcibly unloaded: {0}"

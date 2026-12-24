@@ -1,0 +1,490 @@
+// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
+
+using System.Reflection;
+using System.Text;
+using CrystalData;
+using Tinyhand;
+using ValueLink;
+using Xunit;
+
+namespace xUnitTest.CrystalDataTest;
+
+[TinyhandObject(Structural = true)]
+public partial class RandomRoot
+{
+    [Key(0)]
+    public partial int Value { get; set; }
+
+    [Key(1, PropertyName = "Items", PropertyAccessibility = PropertyAccessibility.GetterOnly)]
+    private RandomItem.GoshujinClass items = new();
+
+    [Key(2, PropertyName = "Point", PropertyAccessibility = PropertyAccessibility.GetterOnly)]
+    private StoragePoint<RandomNode> point = new();
+}
+
+[TinyhandObject(Structural = true)]
+[ValueLinkObject(Isolation = IsolationLevel.Serializable)]
+public partial class RandomItem
+{
+    public RandomItem()
+    {
+    }
+
+    public RandomItem(int id)
+    {
+        this.id = id;
+    }
+
+    [Key(0, PropertyName = "Id", PropertyAccessibility = PropertyAccessibility.GetterOnly)]
+    [Link(Unique = true, Primary = true, Type = ChainType.Ordered)]
+    private int id;
+
+    [Key(1)]
+    public partial int Value { get; set; }
+
+    [Key(2, PropertyName = "Point", PropertyAccessibility = PropertyAccessibility.GetterOnly)]
+    private StoragePoint<RandomNode> point = new();
+
+    [Key(3, PropertyName = "Text", PropertyAccessibility = PropertyAccessibility.GetterOnly)]
+    private StoragePoint<string> text = new();
+}
+
+[TinyhandObject(Structural = true)]
+public partial class RandomNode
+{
+    [Key(0)]
+    public partial int Value { get; set; }
+
+    [Key(1, PropertyName = "Child", PropertyAccessibility = PropertyAccessibility.GetterOnly)]
+    private StoragePoint<RandomNode> child = new();
+
+    [Key(2, PropertyName = "Items", PropertyAccessibility = PropertyAccessibility.GetterOnly)]
+    private RandomItem.GoshujinClass items = new();
+}
+
+/// <summary>
+/// Compares the data with the recovered one after random operations.
+/// </summary>
+public class RandomRecoveryTest
+{
+    private const int NumberOfOperations = 150;
+    private const int LongTextLength = 20_000; // Exceeds the maximum length of a journal record.
+
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(100, 2)]
+    [InlineData(200, 3)]
+    public async Task DataIsRecoveredAfterRandomOperations(int firstSeed, int histories)
+    {// Set CRYSTALDATA_RANDOM_SEEDS to test more patterns.
+        var numberOfSeeds = int.TryParse(Environment.GetEnvironmentVariable("CRYSTALDATA_RANDOM_SEEDS"), out var number) ? number : 3;
+        for (var i = 0; i < numberOfSeeds; i++)
+        {
+            await new Session(firstSeed + i, histories).Run();
+        }
+    }
+
+    private sealed class Session(int seed, int histories)
+    {
+        private readonly Random random = new(seed);
+        private readonly RecoveryScope scope = new() { NumberOfHistoryFiles = histories, };
+        private readonly List<string> operations = new();
+        private CrystalControl control = default!;
+        private int counter;
+        private bool isJournalLost;
+
+        private ICrystal<RandomRoot> Crystal => this.control.GetCrystal<RandomRoot>();
+
+        private bool HasLongText => seed % 2 == 0; // Long texts are not recorded in the journal until they are saved.
+
+        private bool IsDynamic => seed % 4 >= 2; // The crystal is created after CrystalControl.PrepareAndLoad().
+
+        public async Task Run()
+        {
+            await using var disposable = this.scope;
+            try
+            {
+                await this.Start();
+                for (var i = 0; i < NumberOfOperations; i++)
+                {
+                    await this.Operate();
+                }
+
+                // Unnecessary files must not be left after a clean shutdown.
+                await this.Restart("Stop");
+                var numberOfPoints = await Count(this.Crystal.Data);
+                await this.scope.Stop();
+                if (histories == 1 && !this.isJournalLost)
+                {
+                    Assert.Equal(numberOfPoints, this.scope.GetStorageFiles().Length);
+                }
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException($"Seed: {seed}, Histories: {histories}, Operations: {string.Join(", ", this.operations)}", ex);
+            }
+        }
+
+        private static async Task<string> Describe(RandomRoot root)
+        {
+            var sb = new StringBuilder();
+            sb.Append(root.Value);
+            await DescribePoint(sb, root.Point);
+            await DescribeItems(sb, root.Items);
+            return sb.ToString();
+        }
+
+        private static async Task DescribePoint(StringBuilder sb, StoragePoint<RandomNode> point)
+        {
+            var start = sb.Length;
+            if (await point.TryGet() is { } node)
+            {
+                sb.Append('<').Append(node.Value);
+                await DescribePoint(sb, node.Child);
+                await DescribeItems(sb, node.Items);
+                sb.Append('>');
+                if (sb.ToString(start, sb.Length - start) == "<0>")
+                {// The default data may not exist after the recovery.
+                    sb.Length = start;
+                }
+            }
+        }
+
+        private static async Task DescribeItems(StringBuilder sb, RandomItem.GoshujinClass items)
+        {
+            foreach (var x in items.OrderBy(x => x.Id).ToArray())
+            {
+                var text = await x.Text.TryGet();
+                sb.Append($"[{x.Id} {x.Value} {(text?.Length > LongTextLength ? text.TrimEnd('a') + "..." : text)}");
+                await DescribePoint(sb, x.Point);
+                sb.Append(']');
+            }
+        }
+
+        private static async Task DeletePoint(StoragePoint<RandomNode> point)
+        {// Collections with IsolationLevel.Serializable do not delete the data of their items.
+            if (await point.TryGet() is { } node)
+            {
+                await DeletePoint(node.Child);
+                foreach (var x in node.Items.ToArray())
+                {
+                    await DeleteItem(x);
+                }
+            }
+
+            await point.DeleteData();
+        }
+
+        private static async Task DeleteItem(RandomItem item)
+        {
+            await DeletePoint(item.Point);
+            await item.Text.DeleteData();
+        }
+
+        private static async Task<int> Count(RandomRoot root)
+            => await CountPoint(root.Point) + await CountItems(root.Items);
+
+        private static async Task<int> CountPoint(StoragePoint<RandomNode> point)
+            => await point.TryGet() is { } node ? 1 + await CountPoint(node.Child) + await CountItems(node.Items) : 0;
+
+        private static async Task<int> CountItems(RandomItem.GoshujinClass items)
+        {
+            var count = 0;
+            foreach (var x in items.ToArray())
+            {
+                count += await CountPoint(x.Point) + (await x.Text.TryGet() is null ? 0 : 1);
+            }
+
+            return count;
+        }
+
+        private async Task Start()
+        {
+            this.control = await this.scope.Start(x =>
+            {
+                if (!this.IsDynamic)
+                {
+                    x.Add<RandomRoot>();
+                }
+            });
+
+            if (this.IsDynamic)
+            {
+                this.control.GetOrCreateCrystal<RandomRoot>(this.scope.GetConfiguration<RandomRoot>());
+            }
+        }
+
+        private async Task Operate()
+        {
+            var root = this.Crystal.Data;
+            var n = this.random.Next(100);
+            if (n < 8)
+            {
+                this.operations.Add("Value");
+                root.Value = ++this.counter;
+            }
+            else if (n < 40)
+            {
+                await this.VisitNode(root, true, x =>
+                {
+                    x.Value = ++this.counter;
+                    return Task.CompletedTask;
+                });
+            }
+            else if (n < 50)
+            {
+                if (this.random.Next(2) == 0)
+                {
+                    this.AddItem(root.Items);
+                }
+                else
+                {
+                    await this.VisitNode(root, true, x =>
+                    {
+                        this.AddItem(x.Items);
+                        return Task.CompletedTask;
+                    });
+                }
+            }
+            else if (n < 58)
+            {// Text
+                if (this.GetItem(root.Items) is { } item)
+                {
+                    var isLong = this.HasLongText && this.random.Next(8) == 0;
+                    this.operations.Add(isLong ? $"LongText({item.Id})" : $"Text({item.Id})");
+                    item.Text.Set((++this.counter).ToString() + (isLong ? new string('a', LongTextLength) : string.Empty));
+                    if (isLong)
+                    {
+                        Assert.True(await item.Text.StoreData(StoreMode.StoreOnly));
+                    }
+                }
+            }
+            else if (n < 62)
+            {// Item value
+                if (this.GetItem(root.Items) is { } item)
+                {
+                    this.operations.Add($"ItemValue({item.Id})");
+                    using (root.Items.LockObject.EnterScope())
+                    {
+                        item.Value = ++this.counter;
+                    }
+                }
+            }
+            else if (n < 64)
+            {// Move
+                if (this.GetItem(root.Items) is { } item && await root.Point.TryGet() is { } node)
+                {
+                    bool isMovable;
+                    using (node.Items.LockObject.EnterScope())
+                    {
+                        isMovable = !node.Items.IdChain.ContainsKey(item.Id);
+                    }
+
+                    if (isMovable)
+                    {
+                        this.operations.Add($"Move({item.Id})");
+                        using (var dataScope = await root.Point.TryLock())
+                        using (root.Items.LockObject.EnterScope())
+                        using (dataScope.Data!.Items.LockObject.EnterScope())
+                        {
+                            item.Goshujin = dataScope.Data.Items;
+                        }
+                    }
+                }
+            }
+            else if (n < 66)
+            {// Remove
+                if (this.GetItem(root.Items) is { } item)
+                {
+                    this.operations.Add($"Remove({item.Id})");
+                    await DeleteItem(item);
+                    using (root.Items.LockObject.EnterScope())
+                    {
+                        item.Goshujin = default;
+                    }
+                }
+            }
+            else if (n < 68)
+            {
+                await this.VisitPoint(root, false, x =>
+                {
+                    this.operations.Add("DeletePoint");
+                    return DeletePoint(x);
+                });
+            }
+            else if (n < 80)
+            {
+                var storeMode = (StoreMode)this.random.Next(3);
+                await this.VisitPoint(root, false, async x =>
+                {
+                    this.operations.Add($"StorePoint({storeMode})");
+                    Assert.True(await x.StoreData(storeMode));
+                });
+            }
+            else if (n < 84)
+            {
+                await this.StoreMetadata("mapCrystal");
+            }
+            else if (n < 87)
+            {
+                await this.StoreMetadata("storageCrystal");
+            }
+            else if (n < 90)
+            {
+                var storeMode = this.random.Next(2) == 0 ? StoreMode.StoreOnly : StoreMode.TryRelease;
+                this.operations.Add($"StoreCrystal({storeMode})");
+                Assert.Equal(CrystalResult.Success, await this.Crystal.StoreData(storeMode, TestContext.Current.CancellationToken));
+            }
+            else if (n < 92)
+            {
+                this.operations.Add("Store");
+                await this.control.Store(TestContext.Current.CancellationToken);
+            }
+            else if (n < 93)
+            {
+                this.operations.Add("StoreAndRelease");
+                await this.control.StoreAndRelease(TestContext.Current.CancellationToken);
+            }
+            else if (n < 95)
+            {
+                this.operations.Add("StoreJournal");
+                await this.control.StoreJournal();
+            }
+            else if (n < 96)
+            {
+                this.operations.Add("Merge");
+                await this.control.MergeJournalForTest();
+            }
+            else if (n < 97)
+            {
+                if (!this.HasLongText && !this.isJournalLost)
+                {// All changes must be recorded.
+                    this.operations.Add("TestJournal");
+                    Assert.True(await this.control.TestAllJournals());
+                }
+            }
+            else
+            {
+                n = this.random.Next(5);
+                if (n == 0)
+                {
+                    await this.Restart("Stop");
+                }
+                else if (n == 1)
+                {// The changes after the last save are lost.
+                    if (this.random.Next(2) == 0)
+                    {
+                        this.operations.Add("Store");
+                        await this.control.Store(TestContext.Current.CancellationToken);
+                        await this.Restart("CrashAfterStore");
+                    }
+                    else
+                    {
+                        this.isJournalLost = true;
+                        await this.Restart("CrashWithoutJournal");
+                    }
+                }
+                else
+                {
+                    await this.Restart("Crash");
+                }
+            }
+        }
+
+        private async Task Restart(string operation)
+        {
+            this.operations.Add(operation);
+            var expected = await Describe(this.Crystal.Data);
+            if (operation == "Stop")
+            {
+                await this.scope.Stop();
+            }
+            else
+            {
+                await this.scope.Crash(operation == "Crash");
+            }
+
+            await this.Start();
+            var actual = await Describe(this.Crystal.Data);
+            if (operation != "CrashWithoutJournal")
+            {
+                Assert.Equal(expected, actual);
+            }
+        }
+
+        private async Task StoreMetadata(string fieldName)
+        {// The index and the map are saved separately in the background.
+            this.operations.Add(fieldName);
+            var storage = this.Crystal.Storage;
+            var crystal = (IPersistable)storage.GetType().GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(storage)!;
+            Assert.Equal(CrystalResult.Success, await crystal.StoreData(StoreMode.StoreOnly, TestContext.Current.CancellationToken));
+        }
+
+        private void AddItem(RandomItem.GoshujinClass items)
+        {
+            var item = new RandomItem(this.random.Next(20)) { Value = ++this.counter, };
+            using (items.LockObject.EnterScope())
+            {
+                if (items.IdChain.ContainsKey(item.Id))
+                {
+                    return;
+                }
+            }
+
+            var hasData = this.random.Next(2) == 0;
+            this.operations.Add(hasData ? $"AddWithData({item.Id})" : $"Add({item.Id})");
+            if (hasData)
+            {// The data is stored in the item until it belongs to a crystal.
+                item.Point.Set(new RandomNode { Value = ++this.counter, });
+                item.Text.Set((++this.counter).ToString());
+            }
+
+            using (items.LockObject.EnterScope())
+            {
+                items.Add(item);
+            }
+        }
+
+        private RandomItem? GetItem(RandomItem.GoshujinClass items)
+        {
+            using (items.LockObject.EnterScope())
+            {
+                return items.Count == 0 ? default : items.OrderBy(x => x.Id).ElementAt(this.random.Next(items.Count));
+            }
+        }
+
+        private async Task VisitNode(RandomRoot root, bool create, Func<RandomNode, Task> action)
+        {
+            await this.VisitPoint(root, create, async point =>
+            {
+                using var dataScope = await point.TryLock(create ? AcquisitionMode.GetOrCreate : AcquisitionMode.GetOnly);
+                if (dataScope.IsValid)
+                {
+                    this.operations.Add("Node");
+                    await action(dataScope.Data);
+                }
+            });
+        }
+
+        private async Task VisitPoint(RandomRoot root, bool create, Func<StoragePoint<RandomNode>, Task> action)
+        {
+            var point = this.random.Next(3) == 0 ? root.Point : (this.GetItem(root.Items)?.Point ?? root.Point);
+            for (var i = 0; i < 2 && this.random.Next(2) == 0; i++)
+            {
+                RandomNode? node;
+                using (var dataScope = await point.TryLock(create ? AcquisitionMode.GetOrCreate : AcquisitionMode.GetOnly))
+                {
+                    node = dataScope.IsValid ? dataScope.Data : default;
+                }
+
+                if (node is null)
+                {
+                    break;
+                }
+
+                point = this.random.Next(2) == 0 ? node.Child : (this.GetItem(node.Items)?.Point ?? node.Child);
+            }
+
+            await action(point);
+        }
+    }
+}

@@ -16,6 +16,7 @@ public partial class SimpleJournal : IJournal
     public const string CompleteSuffix = ".complete";
     public const string IncompleteSuffix = ".incomplete";
     public const int RecordBufferLength = 1024 * 1024 * 1; // 1MB
+    internal const int WaypointRecordLength = 4; // Size(3), JournalType(1)
     private const int MergeThresholdNumber = 100;
 
     public SimpleJournal(CrystalControl crystalControl, SimpleJournalConfiguration configuration, ILogger<SimpleJournal> logger)
@@ -96,6 +97,11 @@ public partial class SimpleJournal : IJournal
 
         // List main books
         var mainList = await this.ListBooks(this.rawFiler, this.MainConfiguration).ConfigureAwait(false);
+        if (mainList.Result.IsFailure())
+        {// Existing books must not be treated as missing.
+            return mainList.Result;
+        }
+
         this.books = mainList.Books;
         this.recordBufferPosition = mainList.Position;
 
@@ -168,7 +174,7 @@ public partial class SimpleJournal : IJournal
 
     ulong IJournal.AddWaypoint()
     {
-        Span<byte> span = stackalloc byte[4];
+        Span<byte> span = stackalloc byte[WaypointRecordLength];
         span[3] = (byte)JournalType.Waypoint;
         span[2] = 0;
         span[1] = 0;
@@ -328,7 +334,7 @@ public partial class SimpleJournal : IJournal
 
         data = data[..length];
         var retry = 0;
-        List<(ulong Position, string Path)>? loadList = null;
+        List<Book>? loadList = null;
 
 Load:
         if (retry++ >= 2 || this.rawFiler == null)
@@ -340,26 +346,9 @@ Load:
         {
             foreach (var x in loadList)
             {
-                var result = await this.rawFiler.ReadAsync(x.Path, 0, -1).ConfigureAwait(false);
-                if (result.IsFailure)
+                if (!await this.LoadBook(x).ConfigureAwait(false))
                 {
                     return false;
-                }
-
-                try
-                {
-                    using (this.lockBooks.EnterScope())
-                    {
-                        var book = this.books.PositionChain.FindFirst(x.Position);
-                        if (book is not null)
-                        {
-                            book.TrySetBuffer(result.Data);
-                        }
-                    }
-                }
-                finally
-                {
-                    result.Return();
                 }
             }
         }
@@ -384,10 +373,10 @@ Load:
             for (var book = startBook; book != null; book = book.PositionLink.Next)
             {
                 if (!book.IsInMemory)
-                {// Load (start, path)
+                {// Load
                     if (book.Path is not null)
                     {
-                        (loadList ??= new()).Add((book.Position, book.Path));
+                        (loadList ??= new()).Add(book);
                     }
                 }
 
@@ -432,9 +421,11 @@ Load:
     {
         using var storeScope = await this.storeLock.EnterScopeAsync().ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
+        ulong position;
         using (this.lockRecordBuffer.EnterScope())
         {
             this.FlushRecordBufferInternal();
+            position = this.recordBufferPosition;
         }
 
         List<Book>? pending = null;
@@ -460,6 +451,8 @@ Load:
                 }
             }
         }
+
+        this.crystalControl.DeleteObsoleteFiles(position);
 
         using (this.lockBooks.EnterScope())
         {
@@ -601,18 +594,24 @@ Load:
         this.recordBufferLength = 0;
     }
 
-    private async Task<(Book.GoshujinClass Books, ulong Position)> ListBooks(IFiler rawFiler, DirectoryConfiguration directoryConfiguration)
+    private async Task<(CrystalResult Result, Book.GoshujinClass Books, ulong Position)> ListBooks(IFiler rawFiler, DirectoryConfiguration directoryConfiguration)
     {
-        var list = await rawFiler.ListAsync(directoryConfiguration.Path).ConfigureAwait(false);
-        if (list == null)
+        Book.GoshujinClass books = new();
+        var listResult = await rawFiler.TryListAsync(directoryConfiguration.Path).ConfigureAwait(false);
+        if (listResult.Result.IsFailure())
         {
-            return (new Book.GoshujinClass(), 1);
+            return (listResult.Result, books, 1);
         }
 
-        Book.GoshujinClass books = new();
-        foreach (var x in list)
+        foreach (var x in listResult.List)
         {
             _ = Book.TryAdd(this, books, x);
+        }
+
+        var restoreResult = await this.RestoreBooks(rawFiler, directoryConfiguration, books).ConfigureAwait(false);
+        if (restoreResult.IsFailure())
+        {
+            return (restoreResult, books, 1);
         }
 
         await this.RemoveOverlappingBooks(rawFiler, books).ConfigureAwait(false);
@@ -626,7 +625,116 @@ Load:
         }
 
         var position = this.CheckBooksInternal(books);
-        return (books, position);
+        return (CrystalResult.Success, books, position);
+    }
+
+    /// <summary>
+    /// Copies the books that have been lost in the main directory from the backup directory.
+    /// </summary>
+    private async Task<CrystalResult> RestoreBooks(IFiler filer, DirectoryConfiguration directoryConfiguration, Book.GoshujinClass books)
+    {
+        if (this.backupFiler is null || this.BackupConfiguration is null)
+        {
+            return CrystalResult.Success;
+        }
+
+        var listResult = await this.backupFiler.TryListAsync(this.BackupConfiguration.Path).ConfigureAwait(false);
+        if (listResult.Result.IsFailure())
+        {
+            return listResult.Result;
+        }
+
+        Book.GoshujinClass backupBooks = new();
+        foreach (var x in listResult.List)
+        {
+            _ = Book.TryAdd(this, backupBooks, x);
+        }
+
+        foreach (var x in backupBooks.OrderBy(x => x.Position).ThenByDescending(x => x.Length))
+        {
+            if (IsCovered(x))
+            {
+                continue;
+            }
+
+            var result = await this.backupFiler.ReadAsync(x.Path!, 0, -1).ConfigureAwait(false);
+            try
+            {
+                if (result.IsFailure || !x.IsValidData(result.Data.Span))
+                {
+                    this.logger.GetWriter(LogLevel.Warning)?.Write($"Invalid backup: {x}");
+                    continue;
+                }
+
+                var fileName = x.GetFileName();
+                var path = StorageHelper.CombineWithSlash(directoryConfiguration.Path, fileName);
+                var writeResult = await filer.WriteAsync(path, 0, result.Data).ConfigureAwait(false);
+                if (writeResult.IsFailure())
+                {
+                    return writeResult;
+                }
+
+                if (books.FirstOrDefault(y => y.Position == x.Position && y.GetFileName() == fileName) is { } incomplete)
+                {// The file was shorter than the backup.
+                    incomplete.Goshujin = null;
+                }
+
+                _ = Book.TryAdd(this, books, new(path, x.Length));
+                this.logger.GetWriter(LogLevel.Warning)?.Write($"Restored from the backup: {x}");
+            }
+            finally
+            {
+                result.Return();
+            }
+        }
+
+        return CrystalResult.Success;
+
+        bool IsCovered(Book target)
+        {
+            var position = target.Position;
+            foreach (var x in books)
+            {// Ordered by position
+                if (x.Position > position)
+                {
+                    break;
+                }
+                else if (x.NextPosition > position)
+                {
+                    position = x.NextPosition;
+                }
+            }
+
+            return position >= target.NextPosition;
+        }
+    }
+
+    private async Task<bool> LoadBook(Book book)
+    {
+        if (this.rawFiler is not null && book.Path is { } path &&
+            await Load(this.rawFiler, path).ConfigureAwait(false))
+        {
+            return true;
+        }
+
+        return this.backupFiler is not null && this.BackupConfiguration is not null &&
+            await Load(this.backupFiler, StorageHelper.CombineWithSlash(this.BackupConfiguration.Path, book.GetFileName())).ConfigureAwait(false);
+
+        async Task<bool> Load(IFiler filer, string path)
+        {
+            var result = await filer.ReadAsync(path, 0, -1).ConfigureAwait(false);
+            try
+            {
+                using (this.lockBooks.EnterScope())
+                {// The book may have been merged or loaded in the meantime.
+                    return book.Goshujin is null || book.IsInMemory || (result.IsSuccess && book.TrySetBuffer(result.Data));
+                }
+            }
+            finally
+            {
+                result.Return();
+            }
+        }
     }
 
     private async Task RemoveOverlappingBooks(IFiler filer, Book.GoshujinClass books)

@@ -1,6 +1,7 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
 using System.Collections.Concurrent;
+using System.IO.Enumeration;
 using CrystalData.Results;
 
 namespace CrystalData.Filer;
@@ -76,10 +77,10 @@ public class LocalFiler : FilerBase, IFiler
 
     protected override async Task ProcessJobAsync(FilerWork work, CancellationToken cancellationToken)
     {
-        var worker = (LocalFiler)this;
         var tryCount = 0;
 
-        var filePath = CrystalControl.GetRootedFile(worker.CrystalControl, work.Path);
+        // The full path is reused to avoid creating the same string again, except for a prefix: a full path does not end with a period on Windows.
+        var filePath = work.Type == FilerWork.WorkType.List ? CrystalControl.GetRootedFile(this.CrystalControl, work.Path) : work.QueuePath;
         work.Result = CrystalResult.Started;
         // Console.WriteLine($"{work.ToString()} -> {filePath}");
         if (work.Type == FilerWork.WorkType.Write)
@@ -98,8 +99,8 @@ TryWrite:
                 {
                     using (var handle = File.OpenHandle(filePath, mode: FileMode.OpenOrCreate, access: FileAccess.Write))
                     {
-                        await RandomAccess.WriteAsync(handle, work.WriteData.Memory, work.Offset, worker.CancellationToken).ConfigureAwait(false);
-                        worker.logger?.GetWriter(LogLevel.Debug)?.Write($"Written[{work.WriteData.Memory.Length}] {work.Path}");
+                        await RandomAccess.WriteAsync(handle, work.WriteData.Memory, work.Offset, this.CancellationToken).ConfigureAwait(false);
+                        this.logger?.GetWriter(LogLevel.Debug)?.Write($"Written[{work.WriteData.Memory.Length}] {work.Path}");
 
                         if (work.Truncate)
                         {
@@ -127,7 +128,7 @@ TryWrite:
                             return;
                         }
 
-                        worker.logger?.GetWriter(LogLevel.Debug)?.Write($"Directory created: {directoryPath}");
+                        this.logger?.GetWriter(LogLevel.Debug)?.Write($"Directory created: {directoryPath}");
                     }
                     else
                     {
@@ -144,7 +145,7 @@ TryWrite:
                 }
                 catch
                 {
-                    worker.logger?.GetWriter(LogLevel.Warning)?.Write($"Retry {work.Path}");
+                    this.logger?.GetWriter(LogLevel.Warning)?.Write($"Retry {work.Path}");
                     goto TryWrite;
                 }
             }
@@ -179,7 +180,7 @@ TryWrite:
                     var read = 0;
                     while (read < lengthToRead)
                     {
-                        var count = await RandomAccess.ReadAsync(handle, memoryOwner.Memory[read..], checked(offset + read), worker.CancellationToken).ConfigureAwait(false);
+                        var count = await RandomAccess.ReadAsync(handle, memoryOwner.Memory[read..], checked(offset + read), this.CancellationToken).ConfigureAwait(false);
                         if (count == 0)
                         {
                             break;
@@ -191,15 +192,15 @@ TryWrite:
                     // Console.WriteLine($"Read {filePath} {read.ToString()}");
                     if (read != lengthToRead)
                     {
-                        worker.logger?.GetWriter(LogLevel.Error)?.Write($"Unexpected end of file: {work.Path}");
-                        work.Result = CrystalResult.FileOperationError;
+                        this.logger?.GetWriter(LogLevel.Error)?.Write($"Unexpected end of file: {work.Path}");
+                        work.Result = CrystalResult.CorruptedData;
                         return;
                     }
 
                     work.Result = CrystalResult.Success;
                     work.ReadData = memoryOwner;
                     memoryOwner = default;
-                    worker.logger?.GetWriter(LogLevel.Debug)?.Write($"Read[{work.ReadData.Memory.Length}] {work.Path}");
+                    this.logger?.GetWriter(LogLevel.Debug)?.Write($"Read[{work.ReadData.Memory.Length}] {work.Path}");
                     return;
                 }
             }
@@ -215,7 +216,7 @@ TryWrite:
             catch
             {
                 work.Result = CrystalResult.FileOperationError;
-                worker.logger?.GetWriter(LogLevel.Error)?.Write($"Read exception {work.Path}");
+                this.logger?.GetWriter(LogLevel.Error)?.Write($"Read exception {work.Path}");
             }
             finally
             {
@@ -227,7 +228,11 @@ TryWrite:
             try
             {
                 File.Delete(filePath);
-                worker.logger?.GetWriter(LogLevel.Debug)?.Write($"Deleted: {work.Path}");
+                this.logger?.GetWriter(LogLevel.Debug)?.Write($"Deleted: {work.Path}");
+                work.Result = CrystalResult.Success;
+            }
+            catch (DirectoryNotFoundException)
+            {// The file does not exist.
                 work.Result = CrystalResult.Success;
             }
             catch
@@ -248,6 +253,10 @@ TryWrite:
                 }
 
                 Directory.Delete(filePath, true);
+                work.Result = CrystalResult.Success;
+            }
+            catch (DirectoryNotFoundException)
+            {// The directory does not exist.
                 work.Result = CrystalResult.Success;
             }
             catch
@@ -273,24 +282,21 @@ TryWrite:
                 }*/
 
                 (directory, prefix) = StorageHelper.PathToDirectoryAndFile(filePath);
-                var directoryInfo = new DirectoryInfo(directory);
-                foreach (var x in directoryInfo.EnumerateFileSystemInfos())
-                {
-                    if (string.IsNullOrEmpty(prefix) || x.Name.StartsWith(prefix, StringComparison.Ordinal))
-                    {
-                        if (x is FileInfo fi)
-                        {
-                            list.Add(new(fi.FullName, fi.Length));
-                        }
-                        else if (x is DirectoryInfo di)
-                        {
-                            list.Add(new(di.FullName));
-                        }
-                    }
-                }
+                list.AddRange(new FileSystemEnumerable<PathInformation>(directory, ToPathInformation, ListOptions)
+                {// Entries that do not match the prefix are skipped without allocation.
+                    ShouldIncludePredicate = (ref FileSystemEntry x) => x.FileName.StartsWith(prefix, StringComparison.Ordinal),
+                });
+
+                work.Result = CrystalResult.Success;
+            }
+            catch (DirectoryNotFoundException)
+            {// No files
+                work.Result = CrystalResult.Success;
             }
             catch
             {
+                work.Result = CrystalResult.FileOperationError;
+                this.logger?.GetWriter(LogLevel.Error)?.Write($"List exception {work.Path}");
             }
 
             work.OutputObject = list;
@@ -299,7 +305,7 @@ TryWrite:
 
     #region FieldAndProperty
 
-    bool IFiler.SupportsPartialWrite => true;
+    private static readonly EnumerationOptions ListOptions = new() { AttributesToSkip = 0, IgnoreInaccessible = false, };
 
     private ILogger? logger;
     private ConcurrentDictionary<string, bool> checkedPath = new();
@@ -308,6 +314,9 @@ TryWrite:
 
     protected override string GetQueuePath(string path)
         => Path.GetFullPath(CrystalControl.GetRootedFile(this.CrystalControl, path));
+
+    private static PathInformation ToPathInformation(ref FileSystemEntry x)
+        => x.IsDirectory ? new(x.ToFullPath()) : new(x.ToFullPath(), x.Length);
 
     private static (bool Success, string RootedPath) CheckPath(CrystalControl crystalControl, string file)
     {

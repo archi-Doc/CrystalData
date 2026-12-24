@@ -15,9 +15,6 @@ public readonly struct PrepareParam
     internal static PrepareParam New<TData>(CrystalControl crystalControl, bool useQuery)
         => new(crystalControl, typeof(TData), useQuery);
 
-    internal static PrepareParam New(CrystalControl crystalControl, Type dataType, bool useQuery)
-        => new(crystalControl, dataType, useQuery);
-
     private PrepareParam(CrystalControl crystalControl, Type dataType, bool useQuery)
     {
         this.CrystalControl = crystalControl;

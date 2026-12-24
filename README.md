@@ -25,7 +25,7 @@ CrystalData is a persistence engine for .NET. It combines snapshot files, option
 
 ## Requirements
 
-- .NET 10 SDK or later
+- .NET 11 SDK or later
 
 ## Installation
 
@@ -115,8 +115,8 @@ Each registered type has a `CrystalConfiguration`.
 | --- | --- |
 | `SaveFormat` | Selects binary or UTF-8 Tinyhand output. The default comes from `CrystalOptions.DefaultSaveFormat`. |
 | `IsVolatile` | Keeps the crystal in memory without writing snapshot files. |
-| `SaveInterval` | Sets the automatic snapshot interval for the crystal. |
-| `NumberOfHistoryFiles` | Sets the number of retained snapshot files. Use `0` to disable history files. |
+| `SaveInterval` | Sets the longest interval between automatic snapshots. Changes of structural data are saved earlier, after `CrystalOptions.SaveDelay`. |
+| `NumberOfHistoryFiles` | Sets the number of retained snapshot files. Use `0` to disable history files. Existing data is taken over when histories are enabled or disabled. |
 | `FileConfiguration` | Selects the primary snapshot file. |
 | `BackupFileConfiguration` | Selects an optional backup snapshot file. |
 | `StorageConfiguration` | Configures independently loaded `StoragePoint<T>` data. |
@@ -145,6 +145,8 @@ context.AddCrystal<SecondData>(
 
 `CreateCrystal<TData>` creates an independent instance on each call. `GetOrCreateCrystal<TData>` returns the registered instance for that type, or atomically creates and registers one. When an instance already exists, the supplied configuration is ignored. Use different paths for independent crystals.
 
+After an unclean shutdown, a crystal added after `PrepareAndLoad` is restored from the journal when it is loaded. Load it before the next clean shutdown, which ends the recovery.
+
 `Configure`, `ConfigureFile`, and `ConfigureStorage` retain cached data. Call the crystal's `PrepareAndLoad` again before saving with the new settings; the next snapshot save writes to the new destination even when the data has not changed. Reconfiguration does not migrate existing auxiliary files. `SaveConfigurations`, `LoadConfigurations`, and `ResetConfigurations` save, apply, and restore the registered persistence settings.
 
 Additional `CrystalOptions` settings:
@@ -153,7 +155,7 @@ Additional `CrystalOptions` settings:
 | --- | --- |
 | `DataDirectory` | Resolves relative local paths, including the default supplement metadata. |
 | `GlobalStorage` | Supplies auxiliary storage for crystals using `GlobalStorageConfiguration`. |
-| `SaveDelay` | Delays saves requested through the save queue; defaults to one minute. |
+| `SaveDelay` | Delays automatic saves after a change, and retries of failed automatic saves; defaults to one minute. |
 | `MemoryUsageLimit` | Triggers eviction of loaded auxiliary data; defaults to 500 MiB. Locked or pinned data can keep usage above the limit. |
 | `MaxConcurrentUnloads` | Limits concurrent bulk save/release workers; defaults to eight. |
 | `TimeoutUntilForcedRelease` | Controls when a bulk release switches from retrying to forced release; defaults to ten seconds. |
@@ -167,7 +169,9 @@ Additional `CrystalOptions` settings:
 - `EmptyFileConfiguration` and `EmptyDirectoryConfiguration` disable the corresponding file or directory.
 - `S3FileConfiguration` and `S3DirectoryConfiguration` identify objects in an S3 bucket.
 
-Set `BackupFileConfiguration` for one crystal, or set `CrystalOptions.DefaultBackupDirectory` to derive backup locations for crystals, journals, and auxiliary storage that do not define one explicitly.
+Set `BackupFileConfiguration` for one crystal, or set `CrystalOptions.DefaultBackupDirectory` to derive backup locations for crystals, journals, and auxiliary storage (including `CrystalOptions.GlobalStorage`) that do not define one explicitly. The supplement metadata is backed up only if `BackupSupplementFile` is set.
+
+Data loaded from a backup is also restored to the primary location. Journal files that are missing from the primary directory are restored from the journal backup at startup, and damaged ones are read from it.
 
 Snapshot histories provide recovery candidates when the current file is missing or invalid. Journaling requires at least one history file for every journaled crystal.
 
@@ -184,13 +188,17 @@ Use the lifecycle method that matches the operation:
 | `StoreAndRelease()` | Persists all managed data and attempts to release its resources. |
 | `StoreAndRip()` | Persists all managed data, records a clean shutdown, and terminates services. |
 
+Between these calls, changes are saved in the background according to `SaveDelay` and `SaveInterval`. Failures are logged and retried.
+
 For a single crystal, call `ICrystal.StoreData()`. For independently loaded nodes, call `StoragePoint<T>.AddToSaveQueue()` to schedule persistence or `StoragePoint<T>.StoreData()` to request it directly.
 
 Check the `CrystalResult` returned by `PrepareAndLoad` and individual crystal saves. Failed preparation can be retried; `IsPrepared` alone does not confirm that every crystal loaded successfully. `Store`, `StoreAndRelease`, and `StoreAndRip` throw `IOException` for reported persistence failures. Unloaded and deleted crystals are skipped. These operations can also throw cancellation or serialization exceptions.
 
 Accessing `ICrystal<T>.Data` loads it synchronously when necessary and throws `IOException` if preparation or loading fails. Prefer explicit asynchronous preparation during startup. `LoadAllCrystals` loads deferred crystals and throws on a load failure.
 
-Snapshot and auxiliary-data saves await configured backup writes. A failed storage-point write retains its in-memory data and previous storage identifiers for retry. The clean-shutdown marker is written only after the data, journal, and supplement saves succeed.
+Snapshot and auxiliary-data saves await configured backup writes. A failed storage-point write retains its in-memory data and previous storage identifiers for retry. The clean-shutdown marker is written only after the data, journal, and supplement saves succeed. It is omitted if some changes still exist only in the journal, for example because an auxiliary file could not be read, so that the next startup replays them.
+
+Auxiliary files that have been replaced or deleted remain until the metadata or journal records that no longer refer to them have been saved.
 
 ## Concurrency and durability
 
@@ -233,6 +241,8 @@ var product = new CrystalUnit.Builder()
 
 Structural members must be compatible with Tinyhand's structural serialization rules. ValueLink collections can also be used as journaled roots.
 
+A journal record is limited to 16 KB. Larger changes are not journaled, so they can be recovered only after the next save. Journal files are retained: `SimpleJournalConfiguration.JournalCapacityInMBs` is currently not enforced.
+
 ## Auxiliary storage
 
 `StoragePoint<T>` keeps a child object in an independently loaded file. Configure auxiliary storage on the owning crystal:
@@ -248,6 +258,10 @@ context.AddCrystal<RootData>(
         },
     });
 ```
+
+Without `StorageConfiguration`, the data is embedded in the snapshot of the crystal: it is loaded and saved with the crystal, and its changes are not journaled. It is moved to auxiliary storage when the storage is configured later. Derived storage-point types always require auxiliary storage.
+
+The object referenced by a storage point cannot add its own journal records (`ITinyhandCustomJournal`), since `JournalRecordType.AddCustom` identifies its storage files there. Put such an object in a member of the referenced object.
 
 The type containing a storage point must be a Tinyhand structural object. `StoragePoint<T>` reserves Tinyhand key `0`; derived storage-point types must start their own keys at `1`.
 
@@ -268,7 +282,9 @@ await root.Child.StoreData(StoreMode.StoreOnly);
 
 Avoid replacing a storage-point instance with `Set` unless instance replacement is specifically required.
 
-`DeleteData` waits for active data scopes and permanently invalidates the point; later acquisition fails and `PinData` throws. Dispose scopes before deleting. Storage-point queue timing uses `CrystalOptions.SaveDelay`; its per-call delay argument currently has no effect. `StorageControl.StorageUsage` includes retained auxiliary-file histories.
+`DeleteData` waits for active data scopes and permanently invalidates the point; later acquisition fails and `PinData` throws. Dispose scopes before deleting, and call it while the point still belongs to the crystal. Removing an object from a `Serializable` collection does not delete the data of its storage points.
+
+Storage-point queue timing uses `CrystalOptions.SaveDelay`; its per-call delay argument currently has no effect. `StorageControl.StorageUsage` includes retained auxiliary-file histories.
 
 Crystals using the same primary auxiliary-storage directory share a storage instance. Use consistent backup and history settings for that directory. `GlobalStorageConfiguration.Default` selects `CrystalOptions.GlobalStorage`.
 
@@ -297,11 +313,11 @@ Do not embed production credentials in source code. Provide them through the app
 
 `PrepareAndLoad(useQuery: true)` consults the registered `ICrystalDataQuery` when recovery requires a decision. Pass `false` for non-interactive startup behavior. The second argument, `loadCrystals`, can defer loading after a clean shutdown; recovery after an unclean shutdown always loads crystals and replays the journal.
 
-The non-interactive policy accepts backup recovery and continuation after load failures, which can reconstruct default data. To reject failed snapshot loads for previously stored data, set `RequiredForLoading = true`, register an `ICrystalDataQuery` that aborts, and prepare with `useQuery: true`.
+The non-interactive policy accepts backup recovery and continuation after load failures, which can reconstruct default data. An exception is a snapshot that exists but cannot be read, such as a locked file or an object in an unavailable bucket: it is not replaced with default data, and `PrepareAndLoad` fails so that it can be retried. With `useQuery: true`, the query decides. To reject failed snapshot loads for previously stored data, set `RequiredForLoading = true`, register an `ICrystalDataQuery` that aborts, and prepare with `useQuery: true`.
 
 CrystalData checks the primary snapshot, available histories, and configured backups. For previously stored data with `RequiredForLoading = true`, a load failure is passed to `ICrystalDataQuery`; initialization fails when the query chooses to abort.
 
-History snapshots and auxiliary data are hash-checked before deserialization. A damaged primary snapshot can fall back to a valid backup with the same waypoint. Recovery queries may choose to reconstruct defaults when data cannot be loaded; review that policy before using unattended startup with valuable data.
+History snapshots and auxiliary data are hash-checked before deserialization. A damaged primary snapshot can fall back to a valid backup with the same waypoint. Lost or damaged auxiliary data is reconstructed from its backup, or from its histories and the journal. If an auxiliary file exists but cannot be read, access to the storage point throws `IOException` and can be retried. Recovery queries may choose to reconstruct defaults when data cannot be loaded; review that policy before using unattended startup with valuable data.
 
 Journal replay is not transactional. Malformed-record errors may be logged after earlier records have already changed in-memory data. Test your recovery policy with incomplete and damaged journals; successful initialization alone does not prove that every record was replayed.
 
@@ -316,7 +332,7 @@ Journal replay is not transactional. Malformed-record errors may be logged after
 dotnet test CrystalData.slnx -c Release
 ```
 
-The persistence regression tests cover concurrent registration and saves, journal append/save contention, failed primary and backup writes, retry behavior, corrupt hashes, short reads, storage-point locks, pinned data, and clean-shutdown metadata. Tests use isolated local files; they do not replace S3 integration tests or process-crash and power-loss testing.
+The persistence regression tests cover concurrent registration and saves, journal append/save contention, failed primary and backup writes, retry behavior, corrupt hashes, short reads, storage-point locks, pinned data, clean-shutdown metadata, S3 operations with an in-process server, and recovery after simulated crashes. Some of the latter use random operations: set the environment variable `CRYSTALDATA_RANDOM_SEEDS` to test more patterns. Tests use isolated local files; they do not replace integration tests with a live S3 service or power-loss testing.
 
 To collect coverage with Microsoft's `dotnet-coverage` tool:
 

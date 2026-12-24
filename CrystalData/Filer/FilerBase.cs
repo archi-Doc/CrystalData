@@ -2,6 +2,8 @@
 
 #pragma warning disable SA1124 // Do not use regions
 
+using System.Runtime.CompilerServices;
+
 namespace CrystalData.Filer;
 
 /// <summary>
@@ -150,16 +152,19 @@ public abstract class FilerBase : ReusableJobWorker<FilerWork>, IFiler
     }
 
     async Task<List<PathInformation>> IFiler.ListAsync(string path, TimeSpan timeout)
+        => (await ((IFiler)this).TryListAsync(path, timeout).ConfigureAwait(false)).List;
+
+    async Task<(CrystalResult Result, List<PathInformation> List)> IFiler.TryListAsync(string path, TimeSpan timeout)
     {
         var job = this.Rent();
         job.Initialize(FilerWork.WorkType.List, path);
         await this.Add(job).ConfigureAwait(false);
         if (!await this.WaitForJobAsync(job, timeout).ConfigureAwait(false))
         {
-            return new();
+            return (CrystalResult.Aborted, new());
         }
 
-        var result = job.OutputObject as List<PathInformation> ?? new();
+        var result = (job.Result, job.OutputObject as List<PathInformation> ?? new());
         job.OutputObject = null;
         this.Return(job);
         return result;
@@ -207,7 +212,8 @@ public abstract class FilerBase : ReusableJobWorker<FilerWork>, IFiler
         }
     }
 
-    private async Task<CrystalResult> WaitForResultAsync(FilerWork job, TimeSpan timeout)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<CrystalResult> WaitForResultAsync(FilerWork job, TimeSpan timeout)
     {
         if (!await this.WaitForJobAsync(job, timeout).ConfigureAwait(false))
         {
@@ -219,7 +225,8 @@ public abstract class FilerBase : ReusableJobWorker<FilerWork>, IFiler
         return result;
     }
 
-    private async Task<bool> WaitForJobAsync(FilerWork job, TimeSpan timeout)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<bool> WaitForJobAsync(FilerWork job, TimeSpan timeout)
     {
         try
         {

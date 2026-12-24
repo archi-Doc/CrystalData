@@ -312,6 +312,12 @@ public partial class SimpleJournal
         internal bool IsValidData(ReadOnlySpan<byte> data)
             => this.length == data.Length && FarmHash.Hash64(data) == this.hash;
 
+        internal string GetFileName()
+        {
+            var bookTitle = new BookTitle(this.position, this.hash);
+            return bookTitle.ToBase32() + (this.bookType == BookType.Complete ? CompleteSuffix : IncompleteSuffix);
+        }
+
         protected bool IncompleteLinkPredicate()
             => this.IsIncomplete;
 
@@ -343,12 +349,6 @@ public partial class SimpleJournal
         {// using (simpleJournal.lockBooks.EnterScope())
             (lower, upper) = simpleJournal.books.PositionChain.GetRange(start, end - 1);
             return lower is not null && upper is not null && lower.position == start && upper.NextPosition == end;
-        }
-
-        private string GetFileName()
-        {
-            var bookTitle = new BookTitle(this.position, this.hash);
-            return bookTitle.ToBase32() + (this.bookType == BookType.Complete ? CompleteSuffix : IncompleteSuffix);
         }
     }
 }

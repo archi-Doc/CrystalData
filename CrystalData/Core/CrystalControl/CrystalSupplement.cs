@@ -226,6 +226,31 @@ public sealed partial class CrystalSupplement
 
             return leadingJournalPosition;
         }
+
+        public bool LimitLeadingPosition(ulong journalPosition)
+        {
+            var isLimited = false;
+            using (this.lockObject.EnterScope())
+            {
+                foreach (var x in this.planeItems)
+                {
+                    Limit(ref x.LeadingJournalPosition0);
+                    Limit(ref x.LeadingJournalPosition1);
+                    Limit(ref x.LeadingJournalPosition2);
+                }
+            }
+
+            return isLimited;
+
+            void Limit(ref ulong leadingJournalPosition)
+            {
+                if (leadingJournalPosition.CircularCompareTo(journalPosition) > 0)
+                {
+                    leadingJournalPosition = journalPosition;
+                    isLimited = true;
+                }
+            }
+        }
     }
 
     #region FieldAndProperty
@@ -263,6 +288,31 @@ public sealed partial class CrystalSupplement
 
     public ulong SetLeadingJournalPosition(ref Waypoint waypoint, ulong leadingJournalPosition)
         => this.data.SetLeadingPosition(ref waypoint, leadingJournalPosition);
+
+    /// <summary>
+    /// Limits the leading positions to the current position of a journal that has lost its latest records.<br/>
+    /// Otherwise, records added before a leading position would be regarded as already reflected in the snapshot.
+    /// </summary>
+    /// <param name="journalPosition">The current journal position.</param>
+    /// <returns>The result of saving the limited positions, or success if no position was changed.</returns>
+    internal async Task<CrystalResult> LimitLeadingJournalPosition(ulong journalPosition)
+    {
+        if (!this.data.LimitLeadingPosition(journalPosition))
+        {
+            return CrystalResult.Success;
+        }
+
+        try
+        {// Save immediately, since new records are added after the current position.
+            await this.Store(false).ConfigureAwait(false);
+            return CrystalResult.Success;
+        }
+        catch (IOException ex)
+        {
+            this.logger.GetWriter(LogLevel.Error)?.Write(ex.Message);
+            return CrystalResult.FileOperationError;
+        }
+    }
 
     internal async Task<CrystalResult> PrepareAndLoad()
     {

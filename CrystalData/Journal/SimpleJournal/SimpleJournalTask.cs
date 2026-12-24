@@ -7,6 +7,7 @@ public partial class SimpleJournal
     private class SimpleJournalTask : TaskCore
     {
         private readonly SimpleJournal simpleJournal;
+        private bool isFailed;
 
         public SimpleJournalTask(ExecutionRoot root, SimpleJournal simpleJournal)
             : base(root.GetCrystalDataGroup(), Process, ExecutionCoreOptions.DelayedStart)
@@ -19,10 +20,37 @@ public partial class SimpleJournal
             var core = (SimpleJournalTask)parameter!;
             while (await core.TryDelay(core.simpleJournal.SimpleJournalConfiguration.SaveIntervalInMilliseconds).ConfigureAwait(false))
             {
-                await core.simpleJournal.StoreJournalAsync(true, StoreMode.StoreOnly, default).ConfigureAwait(false);
+                await core.StoreJournal(true).ConfigureAwait(false);
             }
 
-            await core.simpleJournal.StoreJournalAsync(false, StoreMode.StoreOnly, default).ConfigureAwait(false);
+            await core.StoreJournal(false).ConfigureAwait(false);
+        }
+
+        private async Task StoreJournal(bool mergeBooks)
+        {
+            string? error = null;
+            try
+            {
+                var result = await this.simpleJournal.StoreJournalAsync(mergeBooks, StoreMode.StoreOnly, default).ConfigureAwait(false);
+                if (result.IsFailure())
+                {
+                    error = result.ToString();
+                }
+            }
+            catch (Exception ex)
+            {// Keep the task running (subsequent records would not be saved).
+                error = ex.Message;
+            }
+
+            if (error is null)
+            {
+                this.isFailed = false;
+            }
+            else if (!this.isFailed)
+            {// The task is executed every second, so only the first of consecutive failures is reported.
+                this.isFailed = true;
+                this.simpleJournal.logger.GetWriter(LogLevel.Error)?.Write($"Failed to store the journal: {error}");
+            }
         }
     }
 }

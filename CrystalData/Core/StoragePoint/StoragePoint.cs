@@ -26,6 +26,8 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
 
     private StorageObject? storageObject; // Lock:StorageControl
 
+    private bool isPointIdUnrecorded; // Whether the data was moved to a storage map, but the identifier may not have been recorded in the journal of the parent.
+
     public ulong PointId => this.pointId;
 
     ref byte IDataLocker<TData>.GetProtectionStateRef() => ref this.GetOrCreateStorageObject().protectionState;
@@ -235,7 +237,7 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     /// A <see cref="Task"/> representing the asynchronous delete operation.
     /// </returns>
     public virtual Task DeleteData(DateTime forceDeleteAfter = default, bool writeJournal = true)
-        => this.GetOrCreateStorageObject().DeleteData(forceDeleteAfter, writeJournal);
+        => ReplayScope.IsActive ? Task.CompletedTask : this.GetOrCreateStorageObject().DeleteData(forceDeleteAfter, writeJournal); // The deletion of the point has its own journal record.
 
     /*void IStructuralObject.SetupStructure(IStructuralObject? parent, int key)
     {
@@ -270,7 +272,7 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     #endregion
 
     Task IDataLocker<TData>.DeletePoint(DateTime forceDeleteAfter, bool writeJournal)
-        => this.GetOrCreateStorageObject().DeleteData(forceDeleteAfter, writeJournal);
+        => ReplayScope.IsActive ? Task.CompletedTask : this.GetOrCreateStorageObject().DeleteData(forceDeleteAfter, writeJournal);
 
     #region Tinyhand
 
@@ -286,16 +288,22 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
         }
         else
         {// StorageObject (In-class or Storage disabled)
-            if (v.pointId == 0)
+            var storageObject = v.storageObject;
+            if (!storageObject.IsEnabled && storageObject.HasData && !ReplayScope.IsActive)
             {
                 var storageMap = v.GetStorageMap();
                 if (storageMap.IsEnabled)
                 {// Assign a new PointId and move it to the appropriate StorageMap.
-                    storageMap.StorageControl.GetOrCreate<TData>(ref v.pointId, ref v.storageObject, storageMap);
+                    var entered = storageObject.TryEnter(); // The data can be moved while it is locked (e.g. an object is added to a crystal in the scope).
+                    v.MoveToStorageMap(storageObject, storageMap);
+                    if (entered)
+                    {
+                        storageObject.Exit();
+                    }
                 }
             }
 
-            v.storageObject.SerializeStoragePoint(ref writer, options);
+            storageObject.SerializeStoragePoint(ref writer, options);
         }
     }
 
@@ -316,13 +324,7 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
         }
         else
         {
-            v.pointId = 0;
-            v.storageObject = null;
-            StorageMap.Disabled.StorageControl.GetOrCreate<TData>(ref v.pointId, ref v.storageObject, StorageMap.Disabled);
-            v.storageObject.SetTypeIdentifier<TData>(); // If the TypeIdentifier is changed, serialization becomes impossible, so update it.
-
-            var data = TinyhandSerializer.Deserialize<TData>(ref reader, options) ?? TinyhandSerializer.Reconstruct<TData>(options);
-            v.storageObject.Set(data);
+            v.SetInlineData(TinyhandSerializer.Deserialize<TData>(ref reader, options) ?? TinyhandSerializer.Reconstruct<TData>(options));
         }
     }
 
@@ -339,7 +341,15 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
         }
 
         var obj = new StoragePoint<TData>();
-        obj.pointId = v.pointId;
+        if (v.storageObject is { IsEnabled: false, HasData: true, } storageObject)
+        {// The point holds the only copy of the data.
+            obj.SetInlineData(TinyhandSerializer.Clone(storageObject.GetData<TData>(), options)!);
+        }
+        else
+        {
+            obj.pointId = v.pointId;
+        }
+
         return obj;
     }
 
@@ -353,25 +363,121 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
 
     private StorageObject GetOrCreateStorageObject()
     {
-        if (Volatile.Read(ref this.storageObject) is { } existing)
+        var storageObject = Volatile.Read(ref this.storageObject);
+        if (storageObject is not null && storageObject.IsEnabled)
         {
-            return existing;
+            if (this.isPointIdUnrecorded)
+            {
+                this.TryRecordPointId(storageObject);
+            }
+
+            return storageObject;
         }
 
         var storageMap = this.GetStorageMap();
+        if (ReplayScope.IsActive)
+        {// The restored data can refer to a point that does not exist in the current map.
+            return storageObject ?? storageMap.StorageControl.TryGet(this.pointId, storageMap) ?? CreateDisabledStorageObject();
+        }
+
+        if (storageObject is not null)
+        {
+            if (!storageMap.IsEnabled || storageObject.IsDeleted)
+            {
+                storageObject.SetOwner(this);
+                return storageObject;
+            }
+            else if (storageObject.HasData || this.pointId == 0)
+            {// The data was set before the point belonged to a crystal, or was loaded from the parent.
+                if (storageObject.TryEnter())
+                {// If the data is in use, it is moved at the next access or when the parent is saved.
+                    try
+                    {
+                        this.MoveToStorageMap(storageObject, storageMap);
+                        this.TryRecordPointId(storageObject);
+                        ((IStructuralObject)this).StructuralRoot?.AddToSaveQueue();
+                    }
+                    finally
+                    {
+                        storageObject.Exit();
+                    }
+                }
+
+                return storageObject;
+            }
+            else if (storageObject.IsLocked)
+            {
+                return storageObject;
+            }
+
+            Volatile.Write(ref this.storageObject, null); // The point was accessed while it did not belong to a crystal.
+        }
+
         var previousPointId = this.pointId;
         storageMap.StorageControl.GetOrCreate<TData>(ref this.pointId, ref this.storageObject, storageMap);
-        this.storageObject.SetTypeIdentifier<TData>(); // If the TypeIdentifier is changed, serialization becomes impossible, so update it.
+        storageObject = this.storageObject;
+        storageObject.SetTypeIdentifier<TData>(); // If the TypeIdentifier is changed, serialization becomes impossible, so update it.
+        if (!storageMap.IsEnabled)
+        {
+            storageObject.SetOwner(this);
+        }
 
-        if (this.pointId != previousPointId &&
-            ((IStructuralObject)this).TryGetJournalWriter(out var root, out var writer, true) == true)
+        if (this.pointId != previousPointId)
+        {
+            this.TryRecordPointId(storageObject);
+            ((IStructuralObject)this).StructuralRoot?.AddToSaveQueue(); // The parent holds the identifier.
+        }
+
+        return storageObject;
+    }
+
+    private static StorageObject CreateDisabledStorageObject()
+    {
+        ulong pointId = 0;
+        StorageObject? storageObject = null;
+        StorageMap.Disabled.StorageControl.GetOrCreate<TData>(ref pointId, ref storageObject, StorageMap.Disabled);
+        storageObject.SetTypeIdentifier<TData>(); // If the TypeIdentifier is changed, serialization becomes impossible, so update it.
+        return storageObject;
+    }
+
+    private void SetInlineData(TData data)
+    {// The data is stored in the parent until it is moved to a storage map.
+        var storageObject = CreateDisabledStorageObject();
+        storageObject.Set(data);
+        storageObject.SetOwner(this);
+        this.pointId = 0;
+        this.storageObject = storageObject;
+    }
+
+    /// <summary>
+    /// Moves the data stored in the parent to the storage map, so that it is saved independently and its changes are recorded.
+    /// </summary>
+    private void MoveToStorageMap(StorageObject storageObject, StorageMap storageMap)
+    {
+        StorageObject? reference = storageObject;
+        storageMap.StorageControl.GetOrCreate<TData>(ref this.pointId, ref reference, storageMap);
+        storageObject.RecordInlineData();
+        this.isPointIdUnrecorded = true;
+    }
+
+    /// <summary>
+    /// Records the identifier in the journal of the parent. If the data cannot be restored yet, the parent must keep the previous data.
+    /// </summary>
+    private void TryRecordPointId(StorageObject storageObject)
+    {
+        if (!storageObject.IsRestorable)
+        {
+            return;
+        }
+
+        if (((IStructuralObject)this).TryGetJournalWriter(out var root, out var writer, true))
         {
             writer.Write(JournalRecordType.Value);
             writer.Write(this.pointId);
             root.AddJournalAndDispose(ref writer);
         }
 
-        return this.storageObject;
+        this.isPointIdUnrecorded = false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

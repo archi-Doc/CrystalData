@@ -45,17 +45,8 @@ internal class CrystalDataQueryDefault : ICrystalDataQuery
 
     #region Misc
 
-    private void WriteRaw(string? message = null)
-        => Console.Write(message);
-
     private void WriteLineRaw(string? message = null)
         => Console.WriteLine(message);
-
-    private void Write(ulong hashed)
-        => this.WriteRaw(HashedString.Get(hashed));
-
-    private void WriteLine(ulong hashed)
-        => this.WriteLineRaw(HashedString.Get(hashed));
 
     private string? ReadLine()
     {
@@ -79,7 +70,7 @@ internal class CrystalDataQueryDefault : ICrystalDataQuery
 
         while (true)
         {
-            var input = Console.ReadLine();
+            var input = this.ReadLine();
             if (input == null)
             {// Ctrl+C
                 this.WriteLineRaw();
@@ -101,9 +92,6 @@ internal class CrystalDataQueryDefault : ICrystalDataQuery
             }
         }
     }
-
-    private Task<YesOrNo> RequestYesOrNo(ulong hash)
-       => this.RequestYesOrNoInternal(HashedString.Get(hash));
 
     private Task<YesOrNo> RequestYesOrNo(ulong hash, object obj1)
        => this.RequestYesOrNoInternal(string.Format(HashedString.Get(hash), obj1));

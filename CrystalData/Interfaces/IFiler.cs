@@ -60,6 +60,17 @@ public interface IFiler
     /// <returns>A list of directories and files that match the search criteria.</returns>
     Task<List<PathInformation>> ListAsync(string path, TimeSpan timeout);
 
+    /// <summary>
+    /// List files and directories matching the path, reporting a failure instead of an incomplete list.
+    /// </summary>
+    /// <param name="path">Specify the path of the search criteria.<br/>
+    /// Directory: "Directory/"<br/>
+    /// Directory and prefix: "Directory/Prefix".</param>
+    /// <param name="timeout">A <see cref="TimeSpan"/> that represents the number of milliseconds to wait, or a <see cref="TimeSpan"/> that represents -1 milliseconds to wait indefinitely.</param>
+    /// <returns>The result and the directories and files that match the search criteria. A missing directory is an empty list, not a failure.</returns>
+    async Task<(CrystalResult Result, List<PathInformation> List)> TryListAsync(string path, TimeSpan timeout)
+        => (CrystalResult.Success, await this.ListAsync(path, timeout).ConfigureAwait(false));
+
     #region InfiniteTimeout
 
     Task<CrystalMemoryOwnerResult> ReadAsync(string path, long offset, int length)
@@ -76,6 +87,9 @@ public interface IFiler
 
     Task<List<PathInformation>> ListAsync(string path)
     => this.ListAsync(path, Timeout.InfiniteTimeSpan);
+
+    Task<(CrystalResult Result, List<PathInformation> List)> TryListAsync(string path)
+        => this.TryListAsync(path, Timeout.InfiniteTimeSpan);
 
     #endregion
 }

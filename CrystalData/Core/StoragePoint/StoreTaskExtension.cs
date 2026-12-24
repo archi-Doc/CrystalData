@@ -4,28 +4,31 @@ namespace CrystalData.Unload;
 
 internal static class StoreTaskExtension
 {
-    private const int WaitTimeInMilliseconds = 1_000;
+    // Most locks are released immediately (e.g. a storage point is being saved), so the interval is extended gradually.
+    private const int MinimumRetryIntervalInMilliseconds = 10;
+    private const int MaximumRetryIntervalInMilliseconds = 1_000;
 
     public static async Task StoreTask(CrystalControl crystalControl, ReleaseTask.GoshujinClass goshujin, StoreMode storeMode, CancellationToken cancellationToken)
     {
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var result = await ProcessGoshujin(crystalControl, goshujin, storeMode, cancellationToken).ConfigureAwait(false);
-            if (result.Remaining == 0)
+            var delay = await ProcessGoshujin(crystalControl, goshujin, storeMode, cancellationToken).ConfigureAwait(false);
+            if (delay == TimeSpan.Zero)
             {
                 return;
             }
-            else if (result.Unloaded == 0)
-            {
-                await Task.Delay(WaitTimeInMilliseconds, cancellationToken).ConfigureAwait(false);
-            }
+
+            await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
         }
     }
 
-    public static async Task<(int Unloaded, int Remaining)> ProcessGoshujin(CrystalControl crystalControl, ReleaseTask.GoshujinClass goshujin, StoreMode storeMode, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Processes the tasks until no task is left, or the remaining tasks wait for a retry.
+    /// </summary>
+    /// <returns>The time until the next retry, or zero if there is no task.</returns>
+    private static async Task<TimeSpan> ProcessGoshujin(CrystalControl crystalControl, ReleaseTask.GoshujinClass goshujin, StoreMode storeMode, CancellationToken cancellationToken)
     {
-        var unloaded = 0;
         ReleaseTask? task;
         DateTime utc;
 
@@ -35,15 +38,15 @@ internal static class StoreTaskExtension
             utc = DateTime.UtcNow;
             using (goshujin.LockObject.EnterScope())
             {
-                task = goshujin.LastProcessedChain.First;
+                task = goshujin.NextProcessChain.First;
                 if (task is null)
                 {// No remaining tasks.
-                    return (unloaded, 0);
+                    return TimeSpan.Zero;
                 }
 
-                if ((utc - task.LastProcessed) < TimeSpan.FromMilliseconds(WaitTimeInMilliseconds))
-                {
-                    return (unloaded, goshujin.LastProcessedChain.Count);
+                if (task.NextProcess > utc)
+                {// A timer has a resolution of milliseconds.
+                    return task.NextProcess - utc + TimeSpan.FromMilliseconds(1);
                 }
 
                 task.Goshujin = null;
@@ -57,25 +60,27 @@ internal static class StoreTaskExtension
             if (storeMode == StoreMode.StoreOnly)
             {// Store only
                 CheckResult(await task.PersistableObject.StoreData(StoreMode.StoreOnly, cancellationToken).ConfigureAwait(false), task);
-                unloaded++;
             }
             else if (storeMode == StoreMode.ForceRelease ||
                 (utc - task.FirstProcessed) > crystalControl.Options.TimeoutUntilForcedRelease)
             {// Force release
                 CheckResult(await task.PersistableObject.StoreData(StoreMode.ForceRelease, cancellationToken).ConfigureAwait(false), task);
                 crystalControl.Logger.GetWriter(LogLevel.Error)?.Write(CrystalDataHashed.Unload.ForceUnloaded, task.PersistableObject.DataType.FullName!);
-                unloaded++;
             }
             else
             {// Try release
                 var result = await task.PersistableObject.StoreData(StoreMode.TryRelease, cancellationToken).ConfigureAwait(false);
                 if (result == CrystalResult.DataIsLocked)
                 {
-                    crystalControl.Logger.GetWriter(LogLevel.Warning)?.Write(CrystalDataHashed.Unload.Locked, task.PersistableObject.DataType.FullName!);
-                    task.RepeatableReadSemaphore?.LockAndSetReleasing();
+                    if (task.RetryInterval >= MaximumRetryIntervalInMilliseconds)
+                    {
+                        crystalControl.Logger.GetWriter(LogLevel.Warning)?.Write(CrystalDataHashed.Unload.Locked, task.PersistableObject.DataType.FullName!);
+                    }
+
+                    task.RetryInterval = Math.Clamp(task.RetryInterval * 2, MinimumRetryIntervalInMilliseconds, MaximumRetryIntervalInMilliseconds);
                     using (goshujin.LockObject.EnterScope())
                     {
-                        task.LastProcessed = utc;
+                        task.NextProcess = DateTime.UtcNow + TimeSpan.FromMilliseconds(task.RetryInterval);
                         task.Goshujin = goshujin;
                     }
                 }
@@ -83,7 +88,6 @@ internal static class StoreTaskExtension
                 {
                     CheckResult(result, task);
                     crystalControl.Logger.GetWriter(LogLevel.Information)?.Write(CrystalDataHashed.Unload.Unloaded, task.PersistableObject.DataType.FullName!);
-                    unloaded++;
                 }
             }
         }
@@ -99,36 +103,23 @@ internal static class StoreTaskExtension
 }
 
 [ValueLinkObject(Isolation = IsolationLevel.Serializable)]
-internal partial class ReleaseTask : IEquatable<ReleaseTask>
+internal partial class ReleaseTask
 {
     public ReleaseTask(IPersistable persistableObject)
     {
         this.PersistableObject = persistableObject;
-        this.RepeatableReadSemaphore = persistableObject as IRepeatableReadSemaphore;
     }
 
     #region FieldAndProperty
 
     public IPersistable PersistableObject { get; }
 
-    public IRepeatableReadSemaphore? RepeatableReadSemaphore { get; }
-
     public DateTime FirstProcessed { get; set; }
 
     [Link(Primary = true, Type = ChainType.Ordered)]
-    public DateTime LastProcessed { get; set; }
+    public DateTime NextProcess { get; set; }
+
+    public int RetryInterval { get; set; }
 
     #endregion
-
-    public override int GetHashCode() => this.PersistableObject.GetHashCode();
-
-    public bool Equals(ReleaseTask? other)
-    {
-        if (other == null)
-        {
-            return false;
-        }
-
-        return this.PersistableObject == other.PersistableObject;
-    }
 }

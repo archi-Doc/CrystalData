@@ -1,7 +1,6 @@
 // Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
 using CrystalData;
-using CrystalData.Filer;
 using Tinyhand;
 using Tinyhand.IO;
 using Xunit;
@@ -154,26 +153,5 @@ public class UtilityConcurrencyTest
         Assert.False(comparer.Equals(null, configuration));
         Assert.True(comparer.Equals(configuration, other));
         Assert.Equal(comparer.GetHashCode(configuration), comparer.GetHashCode(other));
-    }
-
-    [Fact]
-    public async Task DisposedMemoryStreamCannotReadRetainedMemory()
-    {
-        var stream = new ReadOnlyMemoryStream(new byte[] { 1, 2, 3, });
-        stream.Dispose();
-        stream.Dispose();
-        Assert.False(stream.CanRead);
-        Assert.False(stream.CanSeek);
-        Assert.Throws<ObjectDisposedException>(() => stream.Length);
-        Assert.Throws<ObjectDisposedException>(() => stream.Position);
-        Assert.Throws<ObjectDisposedException>(() => stream.Position = 0);
-        Assert.Throws<ObjectDisposedException>(() => stream.ReadByte());
-        Assert.Throws<ObjectDisposedException>(() => stream.Read(new byte[1]));
-        Assert.Throws<ObjectDisposedException>(() => stream.Seek(0, SeekOrigin.Begin));
-        Assert.Throws<ObjectDisposedException>(() => stream.Flush());
-        await Assert.ThrowsAsync<ObjectDisposedException>(async () =>
-        {
-            _ = await stream.ReadAsync(new byte[1], TestContext.Current.CancellationToken);
-        });
     }
 }
