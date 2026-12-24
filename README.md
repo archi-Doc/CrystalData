@@ -457,10 +457,12 @@ builder.ConfigureCrystal(context =>
 
 - One journal is used for all crystals. There is nothing else to do: after a crash, `PrepareAndLoad` applies the journal to the snapshots.
 - A crystal uses the journal if its type is structural, `NumberOfHistoryFiles` is at least 1, and `IsVolatile` is `false`.
-- Several history files are useful: a damaged snapshot is rebuilt from an older one and the journal.
+- Several history files are useful: a damaged snapshot is rebuilt from an older one and the journal, as long as the journal still contains all changes since then.
 - A single change of more than 16 KB is not journaled, and an error is logged. It is saved with the next snapshot. Keep large objects in [storage points](#storage-points).
-- **Journal files are never deleted.** `JournalCapacityInMBs` has no effect at present. To free the space, delete the journal directory after a clean shutdown. The next start logs that positions were corrected. Damaged snapshots can then no longer be rebuilt from the journal.
-- After a crash, crystals that are created at run time are restored when they are loaded. Load them before the next clean shutdown.
+- **The journal is limited to 256 MB.** The oldest files are deleted, but only after all changes in them have been saved in snapshots and storage files. If necessary, data is saved earlier than usual.
+- To set another limit, use `new SimpleJournalConfiguration(directory, journalCapacityInMBs: 1024)`. 256 is the minimum, and `int.MaxValue` keeps all files. A backup of the journal has the same limit.
+- The journal can exceed the limit while data cannot be saved, for example because a storage point stays locked. A warning is logged if the journal becomes twice as large.
+- After a crash, crystals that are created at run time are restored when they are loaded. Load them before the next clean shutdown. Until then, the files with their changes are not deleted.
 
 ## Storage points
 
@@ -618,6 +620,10 @@ await users.Delete(1);
 | The backup is newer than the main file | Loads the backup. |
 | The previous shutdown was not clean | Applies the journal to the snapshots. |
 | The file of a storage point is missing or damaged | Restores it from the backup, or from an older version and the journal. |
+
+The changes since an older version can only be applied if the [journal](#journal) still contains all of them. Otherwise, the older version is used as it is, and an error is logged.
+
+If a journal file cannot be read after a crash, for example because another program locks it, `PrepareAndLoad` returns `Success`, but the changes in this file are lost, and an error is logged.
 
 **Snapshots that are damaged or cannot be deserialized are deleted.** Copy the files before you change a data type in an incompatible way, for example the type of a member.
 
@@ -802,6 +808,7 @@ Most methods return a `CrystalResult`. Check it with `IsSuccess()` or `IsFailure
 | Forgetting `Structural = true` or `partial` properties | Changes are saved only every hour, and not journaled | Use structural types and generated properties |
 | Changing a list in place: `data.List.Add(x)` | The change is not detected | See [Classes](#classes) |
 | Awaiting a save in a scope or in a lock of the same data | The save never completes | Save after the scope |
+| Keeping a scope for a long time | The automatic saves of all data wait for it | Dispose the scope as soon as possible |
 | Not checking `scope.IsValid` | `scope.Data` is null, for example after a timeout | `if (scope.IsValid)` |
 | Keeping the data of a storage point after the scope | Later changes are not saved | Lock the point again |
 | Using a derived storage point without a `StorageConfiguration` | The data is not saved | Configure a storage |

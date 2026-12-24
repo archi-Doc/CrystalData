@@ -159,6 +159,12 @@ internal partial class SimpleStorage : IStorage
 
     async Task<CrystalResult> IPersistable.StoreData(StoreMode storeMode, CancellationToken cancellationToken)
     {
+        if (!this.prepared)
+        {
+            return CrystalResult.NotPrepared;
+        }
+
+        await this.crystalControl.ReplayLoadedCrystals().ConfigureAwait(false); // The metadata must be up-to-date before it is saved.
         if (this.storageCrystal is not null)
         {
             var result = await this.storageCrystal.StoreData(StoreMode.StoreOnly, cancellationToken).ConfigureAwait(false);

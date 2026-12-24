@@ -75,18 +75,28 @@ public class RandomRecoveryTest
     [InlineData(100, 2)]
     [InlineData(200, 3)]
     public async Task DataIsRecoveredAfterRandomOperations(int firstSeed, int histories)
-    {// Set CRYSTALDATA_RANDOM_SEEDS to test more patterns.
-        var numberOfSeeds = int.TryParse(Environment.GetEnvironmentVariable("CRYSTALDATA_RANDOM_SEEDS"), out var number) ? number : 3;
+    {// Set CRYSTALDATA_RANDOM_SEEDS to test more patterns, and CRYSTALDATA_RANDOM_OFFSET to start from a different one.
+        var numberOfSeeds = GetVariable("CRYSTALDATA_RANDOM_SEEDS", 3);
+        firstSeed += GetVariable("CRYSTALDATA_RANDOM_OFFSET", 0);
         for (var i = 0; i < numberOfSeeds; i++)
         {
             await new Session(firstSeed + i, histories).Run();
         }
+
+        static int GetVariable(string name, int defaultValue)
+            => int.TryParse(Environment.GetEnvironmentVariable(name), out var number) ? number : defaultValue;
     }
 
     private sealed class Session(int seed, int histories)
     {
         private readonly Random random = new(seed);
-        private readonly RecoveryScope scope = new() { NumberOfHistoryFiles = histories, };
+        private readonly RecoveryScope scope = new()
+        {
+            NumberOfHistoryFiles = histories,
+            JournalCapacity = IsLimited(seed) ? 0 : null,
+            JournalFileLength = IsLimited(seed) ? 4_096 : null,
+        };
+
         private readonly List<string> operations = new();
         private CrystalControl control = default!;
         private int counter;
@@ -123,6 +133,9 @@ public class RandomRecoveryTest
                 throw new InvalidOperationException($"Seed: {seed}, Histories: {histories}, Operations: {string.Join(", ", this.operations)}", ex);
             }
         }
+
+        private static bool IsLimited(int seed)
+            => seed % 3 == 0; // Old journal files are deleted as soon as their changes have been saved.
 
         private static async Task<string> Describe(RandomRoot root)
         {
@@ -348,6 +361,11 @@ public class RandomRecoveryTest
             {
                 this.operations.Add("StoreJournal");
                 await this.control.StoreJournal();
+                if (IsLimited(seed))
+                {
+                    this.operations.Add("LimitJournal");
+                    await this.scope.LimitJournal();
+                }
             }
             else if (n < 96)
             {

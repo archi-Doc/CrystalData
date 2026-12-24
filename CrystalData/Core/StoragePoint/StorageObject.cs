@@ -512,6 +512,12 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
                 _ => throw new InvalidOperationException(),
             };
 
+            if (journal.IsDeleted(storageId.JournalPosition))
+            {// The records have been deleted because of the capacity, so the next version cannot be compared.
+                previousData = default;
+                continue;
+            }
+
             var plane = this.storageMap.CrystalObject is { } crystalObject ? crystalObject.Plane : 0;
             previousData = await journal.RestoreData(storageId.JournalPosition, upplerLimit, currentData, this.TypeIdentifier, plane, this.PointId).ConfigureAwait(false);
             if (previousData is null)
@@ -1016,7 +1022,7 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
             }
 
             // The changes are restored from the journal when the data is loaded.
-            this.unsavedPosition = this.storageId0.JournalPosition;
+            this.unsavedPosition = this.GetReplayPosition(this.storageId0.JournalPosition);
             try
             {
                 await this.PrepareAndLoadInternal<object>().ConfigureAwait(false);
@@ -1047,6 +1053,9 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
     {
         this.storageControl.SetDataControlState(this, state);
     }
+
+    private ulong GetReplayPosition(ulong journalPosition)
+        => this.storageMap.CrystalControl?.GetReplayPosition(journalPosition) ?? journalPosition;
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask PrepareAndLoadInternal<TData>()
@@ -1111,7 +1120,7 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
             if (isUnsaved)
             {// Since the storage was lost, attempt to reconstruct it using the existing data and the journal.
                 TData? restoredData = default;
-                var journalPosition = this.storageId0.JournalPosition;
+                var journalPosition = isLost ? this.storageId0.JournalPosition : this.GetReplayPosition(this.UnsavedPosition);
                 if (this.storageMap.Journal is { } journal)
                 {
                     var plane = this.storageMap.CrystalObject is { } crystalObject ? crystalObject.Plane : 0;
@@ -1130,9 +1139,9 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
 
                 this.SetDataInternal(data, false, default);
 
-                // The restored data is not stored yet.
+                // The restored data is not stored yet. If some records have been lost, later changes can be restored only after it is stored.
                 Interlocked.CompareExchange(ref this.unsavedPosition, journalPosition, 0);
-                this.storageControl.AddToSaveQueue(this);
+                this.storageControl.AddToSaveQueue(this, restoredData is null);
                 return;
             }
 

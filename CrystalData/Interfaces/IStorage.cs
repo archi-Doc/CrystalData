@@ -84,7 +84,7 @@ public interface IStorage : IPersistable
     Task<CrystalResult> DeleteStorageAsync();
 
     /// <summary>
-    /// Writes the state of the storage to the log, for debugging.
+    /// Writes the number and the total size of the files to the console, for debugging.
     /// </summary>
     void Dump()
     {

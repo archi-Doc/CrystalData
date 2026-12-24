@@ -63,6 +63,86 @@ public class CrashRecoveryTest
         Assert.Equal(0, control.GetCrystal<RecoveryData2>().Data.Value);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChangesAreKeptWhenTheStartFails(bool isTerminated)
+    {
+        await using var scope = new RecoveryScope();
+        var control = await scope.Start(Register);
+        control.GetCrystal<RecoveryData>().Data.First = 1;
+        control.GetCrystal<RecoveryData2>().Data.Value = 1;
+        await Modify(control.GetCrystal<RecoveryPoints>().Data.PointA, x => x.First = 1);
+        await control.Store(TestContext.Current.CancellationToken);
+
+        // These changes exist only in the journal.
+        control.GetCrystal<RecoveryData>().Data.Second = 2;
+        control.GetCrystal<RecoveryData2>().Data.Value = 3;
+        control.GetCrystal<RecoveryPoints>().Data.Value = 4;
+        await Modify(control.GetCrystal<RecoveryPoints>().Data.PointA, x => x.Second = 5);
+        await scope.Crash();
+        foreach (var x in new[] { nameof(RecoveryData), nameof(RecoveryData2), nameof(RecoveryPoints), })
+        {// One of the snapshots cannot be read, so the application saves the data that has been loaded, and exits.
+            var path = Assert.Single(scope.GetSnapshots(scope.DataDirectory, x));
+            using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                Assert.Equal(CrystalResult.FileOperationError, await scope.TryStart(Register));
+                if (isTerminated)
+                {
+                    await scope.Stop(false);
+                }
+                else
+                {
+                    await scope.Control.Store(TestContext.Current.CancellationToken);
+                }
+            }
+
+            if (!isTerminated)
+            {
+                await scope.Crash();
+            }
+        }
+
+        control = await scope.Start(Register);
+        Assert.Equal((1, 2), (control.GetCrystal<RecoveryData>().Data.First, control.GetCrystal<RecoveryData>().Data.Second));
+        Assert.Equal(3, control.GetCrystal<RecoveryData2>().Data.Value);
+        Assert.Equal(4, control.GetCrystal<RecoveryPoints>().Data.Value);
+        await AssertPoint(control.GetCrystal<RecoveryPoints>().Data.PointA, 1, 5);
+
+        static void Register(RecoveryScope.Registration registration)
+        {
+            registration.Add<RecoveryData>();
+            registration.Add<RecoveryData2>();
+            registration.Add<RecoveryPoints>();
+        }
+    }
+
+    [Fact]
+    public async Task DamagedSnapshotsAreRestoredWhenThereAreManyCrystals()
+    {// The supplement contains only the positions of the last 100 crystals.
+        const int Count = 120;
+        await using var scope = new RecoveryScope { HasStorage = false, NumberOfHistoryFiles = 2, };
+        var control = await scope.Start(x => { });
+        var crystals = Create();
+        for (var i = 1; i <= 2; i++)
+        {
+            Array.ForEach(crystals, x => x.Data.First = i);
+            await control.Store(TestContext.Current.CancellationToken);
+        }
+
+        await scope.Stop();
+        for (var i = 0; i < Count; i++)
+        {
+            await File.WriteAllTextAsync(scope.GetSnapshots(scope.DataDirectory, $"data{i}")[^1], "Damaged", TestContext.Current.CancellationToken);
+        }
+
+        control = await scope.Start(x => { });
+        Assert.All(Create(), x => Assert.Equal(2, x.Data.First));
+
+        ICrystal<RecoveryData>[] Create()
+            => Enumerable.Range(0, Count).Select(x => control.CreateCrystal<RecoveryData>(scope.GetConfiguration<RecoveryData>($"data{x}"))).ToArray();
+    }
+
     [Fact]
     public async Task StoragePointSavedAfterTheMapSnapshotIsRecovered()
     {

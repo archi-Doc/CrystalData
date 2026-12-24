@@ -100,7 +100,7 @@ Set the environment variable `CRYSTALDATA_RANDOM_SEEDS` to the number of random 
 - S3 operations were tested with an in-process server that emulates the requests in use, not with a live bucket, credentials, or network failures.
 - Crashes were simulated by restoring the files at the time of the crash. Power loss and partially written sectors were not tested.
 - Snapshot writes without histories still overwrite in place. Persistence is not an atomic transaction across crystals, journals, storage files, and backups.
-- A record larger than 16 KB is not journaled, so the change can be recovered only after the next save. `SimpleJournalConfiguration.JournalCapacityInMBs` is not enforced.
+- A record larger than 16 KB is not journaled, so the change can be recovered only after the next save. `SimpleJournalConfiguration.JournalCapacityInMBs` was not enforced before version 0.54.0.
 - Custom journal records (`ITinyhandCustomJournal`) of the object referenced by a storage point are not replayed, since `JournalRecordType.AddCustom` identifies its storage files there. Members of the object can use them.
 - Tinyhand 0.151.0 changed the type identifiers of closed generic types. They are updated when the storage points are attached to a crystal, but data of such types that exists only in the journal of a crashed session with an earlier version cannot be restored.
 - Application mutations of root objects, referenced collection values, and singleton observers require application-level synchronization. Cross-process writers and controls sharing writable paths remain unsupported.

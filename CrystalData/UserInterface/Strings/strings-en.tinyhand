@@ -20,6 +20,8 @@ Journal=
   Restored="Data has been restored from the journal file: {0}"
   ReadFailure="The journal file was read, but data recovery was unsuccessful."
   Lost="Journal files required to restore the latest data have been lost: {0}"
+  NotSaved="The journal exceeds its capacity. Old journal files cannot be deleted, because they contain changes that have not been saved: {0}"
+  NotLoaded="The journal exceeds its capacity. Old journal files cannot be deleted, because they contain changes of crystals that have not been loaded since the unclean shutdown."
 
 LocalFiler=
   FailedToAccess="Failed to access files in directory '{0}'"

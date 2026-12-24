@@ -1,5 +1,7 @@
 // Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
+using System.Reflection;
+using Arc.Threading;
 using CrystalData;
 using CrystalData.Supplement;
 using Microsoft.Extensions.DependencyInjection;
@@ -13,6 +15,8 @@ namespace xUnitTest.CrystalDataTest;
 /// </summary>
 internal sealed class RecoveryScope : IAsyncDisposable
 {
+    private const BindingFlags PrivateFlags = BindingFlags.Instance | BindingFlags.NonPublic;
+
     private readonly string directory = Directory.CreateTempSubdirectory("CrystalData-Recovery-").FullName;
     private CrystalControl? control;
 
@@ -44,9 +48,24 @@ internal sealed class RecoveryScope : IAsyncDisposable
     public int JournalSaveInterval { get; init; } = int.MaxValue;
 
     /// <summary>
+    /// Gets or sets the capacity of the journal (megabytes), or <see langword="null"/> to use the default. Unlike the public settings, it can be less than the minimum.
+    /// </summary>
+    public int? JournalCapacity { get; set; }
+
+    /// <summary>
+    /// Gets the size of a complete journal file (bytes), or <see langword="null"/> to use the default.
+    /// </summary>
+    public int? JournalFileLength { get; init; }
+
+    /// <summary>
     /// Gets or sets the action that is called before the data is loaded.
     /// </summary>
     public Action<CrystalControl>? Preparing { get; set; }
+
+    /// <summary>
+    /// Gets the control of the current session, even if the start has failed.
+    /// </summary>
+    public CrystalControl Control => this.control!;
 
     public CrystalOptions Options { get; init; } = new();
 
@@ -100,7 +119,7 @@ internal sealed class RecoveryScope : IAsyncDisposable
             context.SetCrystalOptions(this.Options with { DataDirectory = this.directory, });
             if (this.HasJournal)
             {
-                context.SetJournal(new SimpleJournalConfiguration(new LocalDirectoryConfiguration(this.JournalDirectory), saveIntervalInMilliseconds: this.JournalSaveInterval)
+                context.SetJournal(new TestJournalConfiguration(this)
                 {
                     BackupDirectoryConfiguration = this.HasBackup ? new LocalDirectoryConfiguration(this.JournalBackupDirectory) : null,
                 });
@@ -136,6 +155,11 @@ internal sealed class RecoveryScope : IAsyncDisposable
     /// <returns>A task that represents the asynchronous operation.</returns>
     public async Task Crash(bool storeJournal = true)
     {
+        // The directory cannot be copied at once, so the data must not be saved in the background in the meantime.
+        var core = (ExecutionCore)typeof(CrystalControl).GetField("crystalControlCore", PrivateFlags)!.GetValue(this.control)!;
+        core.RequestTermination();
+        Assert.True(await core.WaitForTerminationAsync(TimeSpan.FromSeconds(10), cancellationToken: TestContext.Current.CancellationToken));
+
         if (storeJournal)
         {
             await this.control!.StoreJournal();
@@ -150,6 +174,28 @@ internal sealed class RecoveryScope : IAsyncDisposable
         Directory.Delete(this.directory, true);
         Directory.Move(copy, this.directory);
     }
+
+    /// <summary>
+    /// Limits the size of the journal immediately, as the background task does every second.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous operation.</returns>
+    public async Task LimitJournal()
+    {
+        var limiter = typeof(CrystalControl).GetField("journalLimiter", PrivateFlags)!.GetValue(this.control)!;
+        for (var i = 0; i < 4; i++)
+        {// After an unclean shutdown, each call reads a part of the journal.
+            limiter.GetType().GetField("nextTime", PrivateFlags)!.SetValue(limiter, 0);
+            await (Task)limiter.GetType().GetMethod("Process")!.Invoke(limiter, null)!;
+        }
+    }
+
+    /// <summary>
+    /// Gets the total size of the journal files.
+    /// </summary>
+    /// <param name="directory">The directory of the journal.</param>
+    /// <returns>The size in bytes.</returns>
+    public long GetJournalSize(string? directory = null)
+        => new DirectoryInfo(directory ?? this.JournalDirectory).EnumerateFiles().Sum(x => x.Length);
 
     /// <summary>
     /// Waits for the queued file operations (e.g. deletions).
@@ -201,6 +247,16 @@ internal sealed class RecoveryScope : IAsyncDisposable
         foreach (var x in Directory.GetDirectories(source))
         {
             CopyDirectory(x, Path.Combine(destination, Path.GetFileName(x)));
+        }
+    }
+
+    private sealed record TestJournalConfiguration : SimpleJournalConfiguration
+    {
+        public TestJournalConfiguration(RecoveryScope scope)
+            : base(new LocalDirectoryConfiguration(scope.JournalDirectory), saveIntervalInMilliseconds: scope.JournalSaveInterval)
+        {
+            this.JournalCapacityInMBs = scope.JournalCapacity ?? this.JournalCapacityInMBs;
+            this.CompleteBookLength = scope.JournalFileLength ?? this.CompleteBookLength;
         }
     }
 

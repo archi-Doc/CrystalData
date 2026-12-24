@@ -3,6 +3,7 @@
 using System;
 using System.Buffers;
 using System.Runtime.CompilerServices;
+using Arc;
 using CrystalData.Filer;
 using Tinyhand.IO;
 
@@ -11,9 +12,18 @@ namespace CrystalData.Journal;
 /// <summary>
 /// A journal that consists of files in a directory. Configure it with <see cref="CrystalData.SimpleJournalConfiguration"/>; do not create it directly.
 /// </summary>
-/// <remarks>The files are never deleted automatically.</remarks>
+/// <remarks>The oldest files are deleted if the total size exceeds <see cref="SimpleJournalConfiguration.JournalCapacityInMBs"/>, and all changes in them have been saved.</remarks>
 public partial class SimpleJournal : IJournal
 {
+    /// <summary>
+    /// Represents the oldest books, which exceed the capacity.
+    /// </summary>
+    /// <param name="Start">The position of the oldest book.</param>
+    /// <param name="FirstEnd">The position after the oldest book.</param>
+    /// <param name="End">The position after the last book to be deleted.</param>
+    /// <param name="IsDoubled">Whether the size of the journal exceeds twice the capacity.</param>
+    internal readonly record struct Excess(ulong Start, ulong FirstEnd, ulong End, bool IsDoubled);
+
     /// <summary>
     /// The file extension of a complete journal file.
     /// </summary>
@@ -69,6 +79,11 @@ public partial class SimpleJournal : IJournal
 
     internal ILogger logger { get; private set; }
 
+    /// <summary>
+    /// Gets a value indicating whether a gap was found when the files were listed, so that the records before it have been lost.
+    /// </summary>
+    internal bool HasLostBooks { get; private set; }
+
     private readonly SemaphoreLock storeLock = new();
     private CrystalControl crystalControl;
     private bool prepared;
@@ -83,6 +98,8 @@ public partial class SimpleJournal : IJournal
     private int recordBufferLength = 0;
 
     private int recordBufferRemaining => RecordBufferLength - this.recordBufferLength;
+
+    private ulong capacity => (ulong)Math.Max(this.SimpleJournalConfiguration.JournalCapacityInMBs, 0) << 20;
 
     // Books: lockBooks
     private Lock lockBooks = new();
@@ -480,24 +497,7 @@ Load:
 
         using (this.lockBooks.EnterScope())
         {
-            // Limit memory usage
-            while (this.memoryUsage > this.SimpleJournalConfiguration.MaxMemoryCapacity)
-            {
-                if (this.books.InMemoryChain.First is { } b)
-                {
-                    if (!b.IsSaved)
-                    {
-                        break;
-                    }
-
-                    b.ReleaseMemoryInternal();
-                }
-                else
-                {
-                    break;
-                }
-            }
-
+            this.LimitMemoryUsageInternal();
             if (!mergeBooks)
             {
                 return CrystalResult.Success;
@@ -520,6 +520,106 @@ Load:
         }
 
         return CrystalResult.Success;
+    }
+
+    /// <summary>
+    /// Releases the memory of the books that have been read or saved, until the total size is within the limit.
+    /// </summary>
+    internal void LimitMemoryUsage()
+    {
+        using (this.lockBooks.EnterScope())
+        {
+            this.LimitMemoryUsageInternal();
+        }
+    }
+
+    /// <summary>
+    /// Determines whether the journal exceeds its capacity.
+    /// </summary>
+    /// <param name="excess">When this method returns <see langword="true"/>, the books to be deleted.</param>
+    /// <returns><see langword="true"/> if some books must be deleted.</returns>
+    internal bool TryGetExcess(out Excess excess)
+    {
+        excess = default;
+        using (this.lockBooks.EnterScope())
+        {
+            if (this.books.PositionChain.First is not { } first ||
+                this.books.PositionChain.Last is not { } last)
+            {
+                return false;
+            }
+
+            var capacity = this.capacity;
+            var size = last.NextPosition - first.Position; // The books are contiguous.
+            var end = 0ul;
+            for (var book = first; last.NextPosition - book.Position > capacity && IsDeletable(book); book = book.PositionLink.Next!)
+            {
+                end = book.NextPosition;
+            }
+
+            if (end == 0)
+            {
+                return false;
+            }
+
+            excess = new(first.Position, first.NextPosition, end, size > capacity * 2);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Gets the position of the book that contains a journal position, or of the first book if there is no such book.
+    /// </summary>
+    /// <param name="position">The journal position.</param>
+    /// <returns>The position of the first record in the book, or 0 if there are no books.</returns>
+    internal ulong GetBookPosition(ulong position)
+    {
+        using (this.lockBooks.EnterScope())
+        {
+            return (this.books.PositionChain.GetUpperBound(position) ?? this.books.PositionChain.First)?.Position ?? 0;
+        }
+    }
+
+    /// <summary>
+    /// Determines whether the records from a position have been deleted because of the capacity. Otherwise, missing records are lost.
+    /// </summary>
+    /// <param name="position">The journal position.</param>
+    /// <returns><see langword="true"/> if the changes in the deleted records are included in the latest snapshots and storage files.</returns>
+    internal bool IsDeleted(ulong position)
+    {
+        var startingPosition = ((IJournal)this).GetStartingPosition();
+        return position.CircularCompareTo(startingPosition) < 0 &&
+            startingPosition.CircularCompareTo(this.crystalControl.CrystalSupplement.ObsoleteJournalPosition) <= 0;
+    }
+
+    /// <summary>
+    /// Deletes the oldest books that exceed the capacity.
+    /// </summary>
+    /// <param name="position">The records before this position are not necessary. Only books that end at or before it are deleted.</param>
+    /// <returns>A task that completes when the books have been removed, and the deletion of the files has been queued.</returns>
+    internal async Task DeleteExcess(ulong position)
+    {
+        ulong start = 0;
+        ulong end = 0;
+        using var storeScope = await this.storeLock.EnterScopeAsync().ConfigureAwait(false); // Books must not be merged at the same time.
+        using (this.lockBooks.EnterScope())
+        {
+            while (this.books.PositionChain.First is { } first &&
+                this.books.PositionChain.Last is { } last &&
+                last.NextPosition - first.Position > this.capacity &&
+                first.NextPosition.CircularCompareTo(position) <= 0 &&
+                IsDeletable(first))
+            {
+                start = start == 0 ? first.Position : start;
+                end = first.NextPosition;
+                first.DeleteInternal();
+            }
+        }
+
+        if (start != 0)
+        {
+            this.logger.GetWriter()?.Write($"Deleted: {start} - {end}");
+        }
     }
 
     internal async Task MergeForTest()
@@ -602,6 +702,33 @@ Load:
         if (await Book.MergeBooks(this, start, end, owner.AsReadOnlyMemory(0, lastLength)).ConfigureAwait(false))
         {// Success
             this.logger.GetWriter()?.Write($"Merged: {start} - {end}");
+        }
+    }
+
+    /// <summary>
+    /// Determines whether the journal can continue without a book: the next book has been saved.<br/>
+    /// The last book is always kept, since the current position is determined by it at the next start.
+    /// </summary>
+    private static bool IsDeletable(Book book)
+        => book.PositionLink.Next is { IsSaved: true };
+
+    private void LimitMemoryUsageInternal()
+    {// using (this.lockBooks.EnterScope())
+        while (this.memoryUsage > this.SimpleJournalConfiguration.MaxMemoryCapacity)
+        {
+            if (this.books.InMemoryChain.First is { } b)
+            {
+                if (!b.IsSaved)
+                {
+                    break;
+                }
+
+                b.ReleaseMemoryInternal();
+            }
+            else
+            {
+                break;
+            }
         }
     }
 
@@ -846,6 +973,7 @@ Load:
             return position;
         }
 
+        this.HasLostBooks = true;
         while (true)
         {// Delete books that have lost journal consistency.
             var first = books.PositionChain.First;
