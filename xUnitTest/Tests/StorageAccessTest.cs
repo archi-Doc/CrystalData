@@ -363,7 +363,7 @@ public class StorageAccessTest
         {
             Assert.True(dataScope.IsValid);
             items = dataScope.Data;
-            AddItem(items, 1);
+            await AddItem(items, 1);
             item = items.TryGet(1)!;
             child = await item.Point.TryLock();
         }
@@ -373,7 +373,7 @@ public class StorageAccessTest
             Assert.True(child.IsValid);
             await Task.Delay(500, TestContext.Current.CancellationToken); // The background task tries to release the collection.
             Assert.Same(items, await point.TryGet());
-            AddItem(items, 2);
+            await AddItem(items, 2);
             child.Data.First = 10;
         }
 
@@ -392,11 +392,23 @@ public class StorageAccessTest
         Assert.Equal(10, (await items.TryGet(1)!.Point.TryGet())!.First);
         Assert.Null(await items.TryGet(2)!.Point.TryGet());
 
-        static void AddItem(AccessItem.GoshujinClass items, int id)
+        static async Task AddItem(AccessItem.GoshujinClass items, int id)
         {
-            using var writer = items.TryLock(id, AcquisitionMode.CreateOnly);
-            Assert.NotNull(writer);
-            Assert.NotNull(writer.Commit());
+            for (var i = 0; i < 100; i++)
+            {
+                using (var writer = items.TryLock(id, AcquisitionMode.CreateOnly))
+                {
+                    if (writer is not null)
+                    {
+                        Assert.NotNull(writer.Commit());
+                        return;
+                    }
+                }
+
+                await Task.Delay(1, TestContext.Current.CancellationToken); // The background task is trying to release the collection at this moment.
+            }
+
+            Assert.Fail("The collection does not accept changes.");
         }
     }
 }

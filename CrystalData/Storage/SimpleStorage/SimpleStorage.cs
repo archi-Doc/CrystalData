@@ -160,6 +160,10 @@ internal partial class SimpleStorage : IStorage
             return result;
         }
 
+        // The locations of new files may only be recorded in the journal, which requires snapshots.
+        await ((CrystalObjectBase)this.storageCrystal).WaitForFirstSnapshot().ConfigureAwait(false);
+        await ((CrystalObjectBase)this.mapCrystal).WaitForFirstSnapshot().ConfigureAwait(false);
+
         this.storageMap = this.mapCrystal.Data;
         this.storageMap.Enable(this.crystalControl.StorageControl, (CrystalObjectBase)this.mapCrystal, this);
         this.crystalControl.AddReplayTarget((ICrystalInternal)this.storageCrystal, this.storageCrystal.Data);
@@ -395,6 +399,9 @@ internal partial class SimpleStorage : IStorage
             ? await task.ConfigureAwait(false)
             : await CompleteOperations(task, this.backupFiler.DeleteDirectoryAsync(this.backupDirectory, true)).ConfigureAwait(false);
     }
+
+    ulong IStorage.ReserveFile(int size)
+        => this.storageData is { } storageData ? FileToFileId(this.PutFile(storageData, 0, size)) : 0;
 
     void IStorage.DeleteObsoleteFile(ulong fileId)
     {

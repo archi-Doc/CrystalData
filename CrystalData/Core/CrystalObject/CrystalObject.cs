@@ -125,6 +125,9 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
 
     public bool IsOutdated => this.isOutdated;
 
+    public override async Task<bool> WaitForFirstSnapshot()
+        => this.initialSaveTask is not { } task || await task.ConfigureAwait(false) == CrystalResult.Success;
+
     bool ICrystalInternal.IsMetadata => IsMetadata;
 
     IStructuralRoot? IStructuralObject.StructuralRoot { get; set; }
@@ -443,6 +446,8 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
         {
             // Serialize
             var storageMap = obj as StorageMap;
+            var migration = IsMetadata ? default : this.storage?.StorageMap.Migration;
+            var numberOfFailures = migration?.NumberOfFailures ?? 0;
             var newWaypoint = currentWaypoint;
             BytePool.RentedMemory rentMemory;
             ulong startingPosition;
@@ -483,6 +488,15 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
             if (isIdentical)
             {// Identical data
                 goto Exit;
+            }
+
+            if (migration is not null)
+            {// The previous snapshot can be the only copy of data that has been moved to the storage.
+                var migrationResult = await migration.Save(numberOfFailures, cancellationToken).ConfigureAwait(false);
+                if (migrationResult.IsFailure())
+                {
+                    return migrationResult;
+                }
             }
 
             // this.CrystalControl.UnitLogger.GetLogger<TData>().GetWriter(LogLevel.Debug)?.Write("Saved");

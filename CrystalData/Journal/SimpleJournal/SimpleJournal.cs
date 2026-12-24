@@ -49,6 +49,7 @@ public partial class SimpleJournal : IJournal
     internal const int WaypointRecordLength = 4; // Size(3), JournalType(1)
     private const int MergeThresholdNumber = 100;
     private const int MaxReadAttempts = 10;
+    private static readonly TimeSpan StorageTimeout = TimeSpan.FromSeconds(10); // The maximum time that a save waits for storage files.
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SimpleJournal"/> class. It is called by <see cref="CrystalControl"/>.
@@ -428,6 +429,7 @@ public partial class SimpleJournal : IJournal
 
         if (pending is not null)
         {
+            await this.crystalControl.StorageControl.WaitForMovedData(StorageTimeout).ConfigureAwait(false); // The records can refer to files that are being written.
             foreach (var book in pending)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -621,15 +623,15 @@ public partial class SimpleJournal : IJournal
             start = 0;
             for (var candidate = first; candidate is not null && mergeCount < 2; candidate = candidate.PositionLink.Next)
             {
-                if (!candidate.IsIncomplete)
-                {
+                if (!candidate.IsIncomplete || !candidate.IsSaved)
+                {// Unsaved records can refer to storage files that are being written, see StoreJournalAsync().
                     continue;
                 }
 
                 start = candidate.Position;
                 mergeCount = 0;
                 lastLength = 0;
-                for (var book = candidate; book is not null && book.IsIncomplete; book = book.PositionLink.Next)
+                for (var book = candidate; book is not null && book.IsIncomplete && book.IsSaved; book = book.PositionLink.Next)
                 {
                     if (book.Position != start + (ulong)lastLength ||
                         (long)lastLength + book.Length > this.SimpleJournalConfiguration.CompleteBookLength)

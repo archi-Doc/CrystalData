@@ -81,6 +81,12 @@ internal abstract partial class CrystalObjectBase
     public Task ReportDataLoss()
         => this.DataLossHandler?.Invoke() ?? Task.CompletedTask;
 
+    /// <summary>
+    /// Waits until the first snapshot of a new crystal has been written. The journal cannot be applied without a snapshot.
+    /// </summary>
+    /// <returns><see langword="true"/> if there is a snapshot; <see langword="false"/> if it could not be written.</returns>
+    public abstract Task<bool> WaitForFirstSnapshot();
+
     [Link(Unique = true, Type = ChainType.Unordered, AutoLink = false, GenerateValue = true)]
     public uint Plane { get; set; }
 

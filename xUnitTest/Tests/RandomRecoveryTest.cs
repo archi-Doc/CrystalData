@@ -71,27 +71,29 @@ public class RandomRecoveryTest
     private const int LongTextLength = 20_000; // Exceeds the maximum length of a journal record.
 
     [Theory]
-    [InlineData(0, 1)]
-    [InlineData(100, 2)]
-    [InlineData(200, 3)]
-    public async Task DataIsRecoveredAfterRandomOperations(int firstSeed, int histories)
+    [InlineData(0, 1, false)]
+    [InlineData(100, 2, false)]
+    [InlineData(200, 3, false)]
+    [InlineData(300, 1, true)]
+    public async Task DataIsRecoveredAfterRandomOperations(int firstSeed, int histories, bool isStorageAdded)
     {// Set CRYSTALDATA_RANDOM_SEEDS to test more patterns, and CRYSTALDATA_RANDOM_OFFSET to start from a different one.
         var numberOfSeeds = GetVariable("CRYSTALDATA_RANDOM_SEEDS", 3);
         firstSeed += GetVariable("CRYSTALDATA_RANDOM_OFFSET", 0);
         for (var i = 0; i < numberOfSeeds; i++)
         {
-            await new Session(firstSeed + i, histories).Run();
+            await new Session(firstSeed + i, histories, isStorageAdded).Run();
         }
 
         static int GetVariable(string name, int defaultValue)
             => int.TryParse(Environment.GetEnvironmentVariable(name), out var number) ? number : defaultValue;
     }
 
-    private sealed class Session(int seed, int histories)
+    private sealed class Session(int seed, int histories, bool isStorageAdded)
     {
         private readonly Random random = new(seed);
         private readonly RecoveryScope scope = new()
         {
+            HasStorage = !isStorageAdded,
             NumberOfHistoryFiles = histories,
             JournalCapacity = IsLimited(seed) ? 0 : null,
             JournalFileLength = IsLimited(seed) ? 4_096 : null,
@@ -119,6 +121,11 @@ public class RandomRecoveryTest
                 await this.Start();
                 for (var i = 0; i < NumberOfOperations; i++)
                 {
+                    if (!this.scope.HasStorage && i == NumberOfOperations / 3)
+                    {
+                        await this.AddStorage();
+                    }
+
                     await this.Operate();
                 }
 
@@ -213,6 +220,49 @@ public class RandomRecoveryTest
             }
 
             return count;
+        }
+
+        /// <summary>
+        /// Adds a storage to the configuration of the crystal, so that the data of the points is moved from the snapshot to the storage.
+        /// </summary>
+        private async Task AddStorage()
+        {
+            this.operations.Add("AddStorage");
+            var expected = await Describe(this.Crystal.Data);
+            await this.scope.Stop();
+            this.scope.HasStorage = true;
+            for (var i = this.random.Next(4); i > 0; i--)
+            {// Nothing is changed, so nothing can be lost, even if the latest records of the journal are lost.
+                await this.Start();
+                switch (this.random.Next(5))
+                {
+                    case 0:
+                        this.operations.Add("StoreCrystal");
+                        Assert.Equal(CrystalResult.Success, await this.Crystal.StoreData(StoreMode.StoreOnly, TestContext.Current.CancellationToken));
+                        break;
+                    case 1:
+                        this.operations.Add("Store");
+                        await this.control.Store(TestContext.Current.CancellationToken);
+                        break;
+                    case 2:
+                        this.operations.Add("StoreAndRelease");
+                        await this.control.StoreAndRelease(TestContext.Current.CancellationToken);
+                        break;
+                    default:
+                        await this.VisitNode(this.Crystal.Data, false, _ => Task.CompletedTask);
+                        break;
+                }
+
+                var storesJournal = this.random.Next(2) == 0;
+                this.operations.Add(storesJournal ? "Crash" : "CrashWithoutJournal");
+                await this.scope.Crash(storesJournal);
+                this.scope.AgeFiles();
+                this.isJournalLost = true;
+                this.isExaminable = true;
+            }
+
+            await this.Start();
+            Assert.Equal(expected, await Describe(this.Crystal.Data));
         }
 
         private async Task CleanStorages()
@@ -345,6 +395,16 @@ public class RandomRecoveryTest
         {
             var root = this.Crystal.Data;
             var n = this.random.Next(100);
+            if (!this.scope.HasStorage && (n is >= 80 and < 87 || n >= 95))
+            {// There are no storage files, and changes of the data in the points are not recorded.
+                if (n >= 98)
+                {
+                    await this.Restart("Stop");
+                }
+
+                return;
+            }
+
             if (n < 8)
             {
                 this.operations.Add("Value");
@@ -496,7 +556,7 @@ public class RandomRecoveryTest
             }
             else if (n < 97)
             {
-                if (!this.HasLongText && !this.isJournalLost)
+                if (!this.HasLongText && !this.isJournalLost && !isStorageAdded)
                 {// All changes must be recorded.
                     this.operations.Add("TestJournal");
                     Assert.True(await this.control.TestAllJournals());

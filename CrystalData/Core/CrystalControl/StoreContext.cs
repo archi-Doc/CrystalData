@@ -21,6 +21,14 @@ internal sealed class StoreContext
     }
 
     /// <summary>
+    /// Gets the token of the current operation. A release cannot be canceled, since some collections would not accept new writers afterwards.
+    /// </summary>
+    /// <param name="storeMode">The persistence and release mode.</param>
+    /// <returns>The token that ends a wait.</returns>
+    public static CancellationToken GetCancellationToken(StoreMode storeMode)
+        => storeMode == StoreMode.StoreOnly && Current is { } context ? context.CancellationToken : default;
+
+    /// <summary>
     /// Gets a value indicating whether the data is saved by the background task, which must not wait for locks held by users.
     /// </summary>
     public bool IsBackground { get; init; }

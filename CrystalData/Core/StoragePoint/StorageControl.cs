@@ -42,6 +42,7 @@ public partial class StorageControl : IPersistable
     private StorageObject? onMemoryHead; // head is the most recently used object. head.previous is the least recently used object.
     private StorageObject? saveQueueHead;
     private StorageObject? pinnedHead;
+    private List<StorageObject>? movedObjects; // The objects that have been moved to a map since BeginStoring(), or null if the data is not being stored.
     private int releaseFailureTime = -1; // The time (in seconds) of the last failure of ReleaseStorage().
 
     /// <summary>
@@ -177,7 +178,7 @@ public partial class StorageControl : IPersistable
     {
         if (storeMode == StoreMode.StoreOnly)
         {
-            await this.StoreObjects(cancellationToken).ConfigureAwait(false);
+            await this.StoreObjects(this.CreateList(), cancellationToken).ConfigureAwait(false);
         }
         else
         {
@@ -188,16 +189,42 @@ public partial class StorageControl : IPersistable
     }
 
     /// <summary>
-    /// Saves all objects in memory. Locked objects are saved last, and an object that cannot be saved does not prevent the others from being saved.
+    /// Starts to collect the objects that are moved to a map while the crystals are being saved.
     /// </summary>
+    internal void BeginStoring()
+    {
+        using (this.lowestLockObject.EnterScope())
+        {
+            this.movedObjects = new();
+        }
+    }
+
+    /// <summary>
+    /// Gets the objects that have been moved to a map since <see cref="BeginStoring"/>. They may not have been in the lists when the other objects were saved.
+    /// </summary>
+    /// <returns>The objects.</returns>
+    internal List<StorageObject> EndStoring()
+    {
+        using (this.lowestLockObject.EnterScope())
+        {
+            var list = this.movedObjects ?? new();
+            this.movedObjects = default;
+            return list;
+        }
+    }
+
+    /// <summary>
+    /// Saves objects. Locked objects are saved last, and an object that cannot be saved does not prevent the others from being saved.
+    /// </summary>
+    /// <param name="list">The objects.</param>
     /// <param name="cancellationToken">A token to cancel the operation, including the wait for locked objects.</param>
     /// <returns>A task that represents the operation.</returns>
     /// <exception cref="IOException">Some objects could not be saved.</exception>
-    internal async Task StoreObjects(CancellationToken cancellationToken)
+    internal async Task StoreObjects(List<StorageObject> list, CancellationToken cancellationToken)
     {
         ExceptionDispatchInfo? exception = default;
         List<StorageObject>? lockedObjects = default;
-        foreach (var x in this.CreateList())
+        foreach (var x in list)
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
@@ -373,7 +400,9 @@ public partial class StorageControl : IPersistable
     /// <param name="pointId">The identifier of the storage point.</param>
     /// <param name="storageObject">A reference to the <see cref="StorageObject"/> instance. If null, a new instance will be created.</param>
     /// <param name="storageMap">The <see cref="StorageMap"/> to which the <see cref="StorageObject"/> will be associated.</param>
-    internal void GetOrCreate<TData>(ref ulong pointId, [NotNull] ref StorageObject? storageObject, StorageMap storageMap)
+    /// <param name="file">The first storage file of an existing object, or <see langword="null"/> if the data has not been written.</param>
+    /// <returns><see langword="true"/> if the object was added to the map; <see langword="false"/> if it already exists.</returns>
+    internal bool GetOrCreate<TData>(ref ulong pointId, [NotNull] ref StorageObject? storageObject, StorageMap storageMap, StorageMigration.MovedFile? file = default)
     {
         using (this.lowestLockObject.EnterScope())
         {
@@ -387,7 +416,7 @@ public partial class StorageControl : IPersistable
                     // storageObject.Goshujin = storageMap.StorageObjects;
                 }
 
-                return;
+                return false;
             }
 
             uint typeIdentifier;
@@ -397,7 +426,7 @@ public partial class StorageControl : IPersistable
                 if (pointId != 0 &&
                     storageMap.StorageObjects.PointIdChain.TryGetValue(pointId, out storageObject!))
                 {// Found existing StorageObject.
-                    return;
+                    return false;
                 }
 
                 typeIdentifier = TinyhandTypeIdentifier.GetTypeIdentifier<TData>();
@@ -408,7 +437,7 @@ public partial class StorageControl : IPersistable
             {// Use an existing object.
                 if (storageObject.Goshujin == storageMap.StorageObjects)
                 {// Already exists in the specified StorageMap.
-                    return;
+                    return false;
                 }
 
                 typeIdentifier = storageObject.TypeIdentifier;
@@ -427,15 +456,7 @@ public partial class StorageControl : IPersistable
                 pointId = RandomVault.Default.NextUInt64();
             }
 
-            initializedObject.Initialize(pointId, typeIdentifier, storageMap);
-            initializedObject.Goshujin = storageMap.StorageObjects;
-            if (initializedObject.IsPinned && initializedObject.onMemoryNext is null)
-            {
-                this.AddToPinnedList(initializedObject);
-            }
-
-            Volatile.Write(ref storageObject, initializedObject);
-
+            // The changes of the object are recorded as soon as it is initialized, and must follow these records.
             if (((IStructuralObject)storageMap).TryGetJournalWriter(out var root, out var writer, true) == true)
             {
                 writer.Write(JournalRecordType.AddItem);
@@ -443,6 +464,26 @@ public partial class StorageControl : IPersistable
                 writer.Write(typeIdentifier);
                 root.AddJournalAndDispose(ref writer);
             }
+
+            if (file is not null)
+            {
+                initializedObject.SetFirstFile(pointId, storageMap, file);
+            }
+
+            initializedObject.Initialize(pointId, typeIdentifier, storageMap);
+            initializedObject.Goshujin = storageMap.StorageObjects;
+            if (initializedObject.IsPinned && initializedObject.onMemoryNext is null)
+            {
+                this.AddToPinnedList(initializedObject);
+            }
+
+            if (initializedObject.HasData)
+            {
+                this.movedObjects?.Add(initializedObject);
+            }
+
+            Volatile.Write(ref storageObject, initializedObject);
+            return true;
         }
     }
 
@@ -481,7 +522,8 @@ public partial class StorageControl : IPersistable
     /// <param name="storageId">The new storage file, or an invalid identifier if the data is identical to the latest file.</param>
     /// <param name="recordState">The record state obtained before the data was serialized.</param>
     /// <param name="journalPosition">The journal position obtained before the data was serialized.</param>
-    internal void CompleteStore(StorageObject storageObject, StorageId storageId, uint recordState, ulong journalPosition)
+    /// <param name="file">The file of moved data, or <see langword="null"/> if the file has already been written.</param>
+    internal void CompleteStore(StorageObject storageObject, StorageId storageId, uint recordState, ulong journalPosition, StorageMigration.MovedFile? file = default)
     {
         ulong fileIdToDelete = default;
         using (this.lowestLockObject.EnterScope())
@@ -495,6 +537,12 @@ public partial class StorageControl : IPersistable
             {
                 fileIdToDelete = AddStorageInternal(storageObject, storageId);
                 storageObject.AddStorageJournal();
+                if (file is not null)
+                {
+                    storageObject.storageMap.Migration!.AddFile(file, storageObject);
+                }
+
+                storageObject.SetRestorable(true);
             }
 
             storageObject.UpdateUnsavedPosition(recordState, journalPosition);
@@ -508,15 +556,40 @@ public partial class StorageControl : IPersistable
         this.DeleteObsoleteFile(storageObject, fileIdToDelete);
     }
 
+    /// <summary>
+    /// Waits until the first files of the data that is being moved from its parents have been written, regardless of the results.
+    /// </summary>
+    /// <param name="timeout">The maximum time to wait for each storage.</param>
+    /// <returns>A task that represents the operation.</returns>
+    internal async Task WaitForMovedData(TimeSpan timeout)
+    {
+        foreach (var x in Volatile.Read(ref this.storageMaps))
+        {
+            if (x.Migration is { } migration)
+            {
+                await migration.WaitForFiles(timeout).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Reports that the moved data has been recorded in the journal.
+    /// </summary>
+    /// <param name="storageObject">The object whose data has been moved.</param>
+    internal void CompleteMove(StorageObject storageObject)
+    {
+        using (this.lowestLockObject.EnterScope())
+        {
+            storageObject.SetRestorable(true);
+        }
+    }
+
     internal void RemoveLatestStorage(StorageObject storageObject)
     {// The latest storage file has been lost, so the previous one is used.
         ulong fileIdToDelete;
         using (this.lowestLockObject.EnterScope())
         {
-            fileIdToDelete = storageObject.storageId0.FileId;
-            storageObject.storageId0 = storageObject.storageId1;
-            storageObject.storageId1 = storageObject.storageId2;
-            storageObject.storageId2 = default;
+            fileIdToDelete = storageObject.RemoveLatestStorage();
         }
 
         this.DeleteObsoleteFile(storageObject, fileIdToDelete);

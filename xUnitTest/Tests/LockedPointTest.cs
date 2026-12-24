@@ -302,45 +302,31 @@ public class LockedPointTest
         }
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ParentIsNotSavedBeforeTheDataThatWasMovedFromIt(bool isLocked)
+    [Fact]
+    public async Task ParentIsSavedWhileTheDataThatWasMovedFromItIsLocked()
     {
         await using var scope = CreateScope();
         var control = await scope.Start(x => Register(x, false));
         await SetPoint(control.GetCrystal<RandomRoot>().Data.Point, 1);
         await scope.Stop();
+
+        // The data of the point is moved to the storage, and the previous snapshot is the only copy until it is written to a file.
+        control = await scope.Start(x => Register(x, true));
+        var root = control.GetCrystal<RandomRoot>().Data;
         var snapshots = scope.GetSnapshots(scope.DataDirectory, nameof(RandomRoot));
-
-        // The data of the point is moved to the storage, and the previous snapshot is the only copy until it is saved.
-        control = await scope.Start(x => Register(x, true));
-        var data = control.GetCrystal<RandomRoot>().Data;
-        if (isLocked)
+        using (var dataScope = await root.Point.TryLock())
         {
-            using var dataScope = await data.Point.TryLock();
             Assert.True(dataScope.IsValid);
-            data.Value = 2;
-            await Task.Delay(4_000, TestContext.Current.CancellationToken); // The background task tries to save the crystal.
-            Assert.Equal(snapshots, scope.GetSnapshots(scope.DataDirectory, nameof(RandomRoot)));
+            dataScope.Data.Value = 2;
+            root.Value = 2;
+            await WaitUntilReplaced(scope, snapshots);
             await scope.Crash(false);
-        }
-        else
-        {// The storage cannot be written, since the directory is replaced with a file.
-            Directory.Move(scope.StorageDirectory, scope.StorageDirectory + "-moved");
-            await File.WriteAllTextAsync(scope.StorageDirectory, string.Empty, TestContext.Current.CancellationToken);
-            data.Value = 2;
-            await Assert.ThrowsAsync<IOException>(() => control.Store(TestContext.Current.CancellationToken));
-            Assert.Equal(snapshots, scope.GetSnapshots(scope.DataDirectory, nameof(RandomRoot)));
-            await scope.Crash(false);
-            File.Delete(scope.StorageDirectory);
-            Directory.Move(scope.StorageDirectory + "-moved", scope.StorageDirectory);
         }
 
         control = await scope.Start(x => Register(x, true));
-        data = control.GetCrystal<RandomRoot>().Data;
-        Assert.Equal("0<1>", await Describe(data));
-        data.Value = 3;
+        root = control.GetCrystal<RandomRoot>().Data;
+        Assert.Equal("2<1>", await Describe(root));
+        root.Value = 3;
         await control.Store(TestContext.Current.CancellationToken);
         await scope.Crash(false);
         control = await scope.Start(x => Register(x, true));
@@ -351,6 +337,32 @@ public class LockedPointTest
             var configuration = scope.GetConfiguration<RandomRoot>();
             registration.Context.AddCrystal<RandomRoot>(hasStorage ? configuration : configuration with { StorageConfiguration = EmptyStorageConfiguration.Default, });
         }
+    }
+
+    [Fact]
+    public async Task ParentIsNotSavedWithoutItsNewDataThatIsLocked()
+    {
+        await using var scope = CreateScope();
+        var control = await scope.Start(x => x.Add<MigrationRoot>());
+        await control.Store(TestContext.Current.CancellationToken);
+        var snapshots = scope.GetSnapshots(scope.DataDirectory, nameof(MigrationRoot));
+
+        // The data is stored in the point until the point belongs to a crystal.
+        var point = new StoragePoint<string>();
+        point.Set("1");
+        using (var dataScope = await point.TryLock())
+        {
+            Assert.True(dataScope.IsValid);
+            control.GetCrystal<MigrationRoot>().Data.Text = point;
+            await Task.Delay(3_000, TestContext.Current.CancellationToken); // The background task tries to save the crystal.
+            Assert.Equal(snapshots, scope.GetSnapshots(scope.DataDirectory, nameof(MigrationRoot)));
+        }
+
+        await WaitUntilReplaced(scope, snapshots);
+        await control.Store(TestContext.Current.CancellationToken);
+        await scope.Crash(false);
+        control = await scope.Start(x => x.Add<MigrationRoot>());
+        Assert.Equal("1", await control.GetCrystal<MigrationRoot>().Data.Text.TryGet());
     }
 
     [Fact]
@@ -458,6 +470,20 @@ public class LockedPointTest
 
     private static StorageMap GetMap(CrystalControl control)
         => Assert.Single((StorageMap[])typeof(StorageControl).GetField("storageMaps", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(control.StorageControl)!);
+
+    /// <summary>
+    /// Waits until the background task has saved the crystal.
+    /// </summary>
+    private static async Task WaitUntilReplaced(RecoveryScope scope, string[] snapshots)
+    {
+        var name = Path.GetFileName(Assert.Single(snapshots)).Split('.')[0];
+        var stopwatch = Stopwatch.StartNew();
+        while (scope.GetSnapshots(scope.DataDirectory, name) is not [{ } snapshot,] || snapshot == snapshots[0])
+        {
+            Assert.True(stopwatch.Elapsed < Timeout);
+            await Task.Delay(20, TestContext.Current.CancellationToken);
+        }
+    }
 
     /// <summary>
     /// Waits until the background task has saved the points, the crystals, and the metadata.

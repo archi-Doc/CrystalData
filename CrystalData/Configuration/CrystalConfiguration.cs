@@ -136,6 +136,7 @@ public sealed partial record CrystalConfiguration
     /// </summary>
     /// <remarks>
     /// Without a storage, the data of a <see cref="StoragePoint{TData}"/> member is saved in the file of the crystal, but the data of a class derived from <see cref="StoragePoint{TData}"/> is <b>not saved</b>.<br/>
+    /// If a storage is added later, the data in the file of the crystal is moved to it.<br/>
     /// Several crystals can use the same directory. Use equal settings in all of them.
     /// </remarks>
     public StorageConfiguration StorageConfiguration { get; init; } = EmptyStorageConfiguration.Default;
