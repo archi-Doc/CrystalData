@@ -3,13 +3,14 @@
 namespace CrystalData;
 
 /// <summary>
-/// Represents a file path resolved relative to <see cref="CrystalOptions.GlobalDirectory"/>.
+/// Specifies a file in <see cref="CrystalOptions.GlobalDirectory"/>.
 /// </summary>
+/// <remarks>Use it to change the location of all files with one option, for example from a local directory to Amazon S3.</remarks>
 [TinyhandObject]
 public partial record GlobalFileConfiguration : FileConfiguration
 {
     /// <summary>
-    /// Initializes a new instance of the <see cref="GlobalFileConfiguration"/> class with an empty path.
+    /// Initializes a new instance of the <see cref="GlobalFileConfiguration"/> class with an empty path. A crystal then uses the name of its data type as the file name.
     /// </summary>
     public GlobalFileConfiguration()
         : base()
@@ -17,26 +18,19 @@ public partial record GlobalFileConfiguration : FileConfiguration
     }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="GlobalFileConfiguration"/> class with the specified file path.
+    /// Initializes a new instance of the <see cref="GlobalFileConfiguration"/> class.
     /// </summary>
-    /// <param name="file">The file path relative to the common root directory, as defined by <see cref="CrystalOptions.GlobalDirectory"/>.</param>
+    /// <param name="file">The path of the file, relative to <see cref="CrystalOptions.GlobalDirectory"/>.</param>
     public GlobalFileConfiguration(string file)
         : base(file)
     {
     }
 
-    /// <summary>
-    /// Appends the specified suffix to the current path and returns a new <see cref="GlobalFileConfiguration"/> instance.
-    /// </summary>
-    /// <param name="suffix">The suffix to append to the current path.</param>
-    /// <returns>A new <see cref="GlobalFileConfiguration"/> with the appended path.</returns>
+    /// <inheritdoc/>
     public override GlobalFileConfiguration AppendPath(string suffix)
         => new GlobalFileConfiguration(this.Path + suffix);
 
-    /// <summary>
-    /// Returns a string that represents the current <see cref="GlobalFileConfiguration"/>.
-    /// </summary>
-    /// <returns>A string representation of the global file configuration.</returns>
+    /// <inheritdoc/>
     public override string ToString()
         => $"Global file: {this.Path}";
 }

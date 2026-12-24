@@ -6,11 +6,14 @@ using Tinyhand.IO;
 namespace CrystalData.Storage;
 
 /// <summary>
-/// Persists the file index and usage metadata for the built-in auxiliary storage.
+/// The list of the files of a storage and their sizes. It is a part of the metadata; applications do not use it.
 /// </summary>
 [TinyhandObject(Structural = true)]
 public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData>, ITinyhandCustomJournal, IEquatableObject
 {
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SimpleStorageData"/> class without files.
+    /// </summary>
     public SimpleStorageData()
     {
     }
@@ -18,7 +21,7 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
     #region PropertyAndField
 
     /// <summary>
-    /// Gets the sum of all tracked file sizes in bytes.
+    /// Gets the size of all files in bytes.
     /// </summary>
     public long StorageUsage
     {
@@ -32,7 +35,7 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
     }
 
     /// <summary>
-    /// Gets the number of tracked files.
+    /// Gets the number of files.
     /// </summary>
     public int Count
     {
@@ -121,6 +124,11 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
         }
     }
 
+    /// <summary>
+    /// Removes a file from the list. The file itself is not deleted.
+    /// </summary>
+    /// <param name="file">The number of the file.</param>
+    /// <returns><see langword="true"/> if the file was in the list; otherwise, <see langword="false"/>.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool Remove(uint file)
     {
@@ -142,6 +150,12 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
         }
     }
 
+    /// <summary>
+    /// Gets the size of a file.
+    /// </summary>
+    /// <param name="file">The number of the file.</param>
+    /// <param name="size">When this method returns <see langword="true"/>, the size in bytes.</param>
+    /// <returns><see langword="true"/> if the file is in the list; otherwise, <see langword="false"/>.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryGetValue(uint file, out int size)
     {
@@ -151,6 +165,10 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
         }
     }
 
+    /// <summary>
+    /// Gets the numbers of all files.
+    /// </summary>
+    /// <returns>A new array.</returns>
     public uint[] GetFileArray()
     {
         using (this.lockObject.EnterScope())
@@ -169,11 +187,11 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
     }*/
 
     /// <summary>
-    /// Inserts or updates a file entry and its accounted size atomically.
+    /// Adds a file, or changes the size of a file.
     /// </summary>
-    /// <param name="file">The existing identifier, or a value replaced with a new identifier when absent.</param>
-    /// <param name="dataSize">The non-negative size in bytes.</param>
-    /// <exception cref="ArgumentOutOfRangeException">The size is negative.</exception>
+    /// <param name="file">The number of the file. If it is not in the list, it is replaced with a new number.</param>
+    /// <param name="dataSize">The size in bytes.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="dataSize"/> is negative.</exception>
     public void Put(ref uint file, int dataSize)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(dataSize);
@@ -204,10 +222,11 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
     }
 
     /// <summary>
-    /// Creates a unique file entry and includes its size in storage usage.
+    /// Adds a file with a new number.
     /// </summary>
-    /// <param name="size">The non-negative data size in bytes.</param>
-    /// <returns>The new nonzero file identifier.</returns>
+    /// <param name="size">The size in bytes.</param>
+    /// <returns>The number of the file, which is not 0.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="size"/> is negative.</exception>
     public uint NewFileInternal(int size)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(size);
@@ -219,6 +238,11 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
         }
     }
 
+    /// <summary>
+    /// Determines whether two lists contain the same files and sizes. This method is for tests.
+    /// </summary>
+    /// <param name="other">The other list.</param>
+    /// <returns><see langword="true"/> if the lists are equal; otherwise, <see langword="false"/>.</returns>
     public bool EqualsForTest(SimpleStorageData? other)
     {
         if (other is null)

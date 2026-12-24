@@ -5,7 +5,7 @@ using CrystalData.UserInterface;
 namespace CrystalData;
 
 /// <summary>
-/// Supplies runtime context and query behavior while preparing a filer, journal, or storage service.
+/// Contains the context of a preparation. CrystalData creates it and passes it to filers, journals, and storages.
 /// </summary>
 public readonly struct PrepareParam
 {
@@ -29,15 +29,30 @@ public readonly struct PrepareParam
             out newlyRegistered);
     }*/
 
+    /// <summary>
+    /// The control that prepares the object.
+    /// </summary>
     public readonly CrystalControl CrystalControl;
 
+    /// <summary>
+    /// Indicates whether the registered <see cref="ICrystalDataQuery"/> is used.
+    /// </summary>
     public readonly bool UseQuery;
 
+    /// <summary>
+    /// The data type for which the object is prepared. It is used for messages.
+    /// </summary>
     public readonly Type DataType;
 
+    /// <summary>
+    /// Gets the registered query if <see cref="UseQuery"/> is <see langword="true"/>; otherwise, a query that always continues without waiting.
+    /// </summary>
     public ICrystalDataQuery Query
         => this.UseQuery ? this.CrystalControl.Query : this.CrystalControl.QueryContinue;
 
+    /// <summary>
+    /// Gets the full name of <see cref="DataType"/>.
+    /// </summary>
     public string DataTypeName
         => this.DataType.FullName ?? string.Empty;
 }

@@ -6,11 +6,19 @@ using Arc;
 namespace CrystalData.Supplement;
 
 /// <summary>
-/// Maintains persisted metadata used to coordinate crystal snapshots and journal positions.
+/// Contains the metadata of the crystals: which data was saved, and whether the previous shutdown was clean. CrystalData updates it.
 /// </summary>
+/// <remarks>It is saved in <see cref="CrystalOptions.SupplementFile"/>.</remarks>
 public sealed partial class CrystalSupplement
 {
+    /// <summary>
+    /// The default file name: <c>CrystalData.Supplement</c>.
+    /// </summary>
     public const string DefaultSupplementFileName = "CrystalData.Supplement";
+
+    /// <summary>
+    /// The extension of the file that marks a clean shutdown: <c>.Rip</c>. The file is written by <see cref="CrystalControl.StoreAndRip(CancellationToken)"/>, and deleted at the next start.
+    /// </summary>
     public const string RipSuffix = ".Rip";
     private const int ItemLimit = 100;
     private static readonly SaveFormat Format = SaveFormat.Binary; // SaveFormat.Utf8;
@@ -265,8 +273,14 @@ public sealed partial class CrystalSupplement
     private FileConfiguration? mainConfiguration;
     private FileConfiguration? backupConfiguration;
 
+    /// <summary>
+    /// Gets a value indicating whether the previous shutdown was clean. If it was not, the journal is applied at the start.
+    /// </summary>
     public bool IsRip => this.ripCount > 0;
 
+    /// <summary>
+    /// Gets a value indicating whether the supplement file was found and loaded.
+    /// </summary>
     public bool IsSupplementLoaded { get; private set; }
 
     #endregion
@@ -277,15 +291,40 @@ public sealed partial class CrystalSupplement
         this.logger = this.crystalControl.LogUnit.RootLogService.GetLogger<CrystalSupplement>();
     }
 
+    /// <summary>
+    /// Gets the journal position at which a crystal was last saved.
+    /// </summary>
+    /// <typeparam name="TData">The data type of the crystal.</typeparam>
+    /// <param name="fileConfiguration">The snapshot file of the crystal.</param>
+    /// <param name="journalPosition">When this method returns, the position of the last save, or 0.</param>
+    /// <returns><see langword="true"/> if the crystal was saved before; otherwise, <see langword="false"/>.</returns>
     public bool TryGetStoredJournalPosition<TData>(FileConfiguration fileConfiguration, out ulong journalPosition)
         => this.data.TryGetStoredJournalPosition<TData>(fileConfiguration, out journalPosition);
 
+    /// <summary>
+    /// Records that a crystal has been saved. The last 100 crystals are kept.
+    /// </summary>
+    /// <typeparam name="TData">The data type of the crystal.</typeparam>
+    /// <param name="fileConfiguration">The snapshot file of the crystal.</param>
+    /// <param name="journalPosition">The journal position of the saved data.</param>
     public void ReportStored<TData>(FileConfiguration fileConfiguration, ulong journalPosition)
         => this.data.ReportStored<TData>(fileConfiguration, journalPosition);
 
+    /// <summary>
+    /// Gets the journal position up to which all changes are included in a snapshot.
+    /// </summary>
+    /// <param name="waypoint">The waypoint of the snapshot. It is not changed.</param>
+    /// <returns>The recorded position, or the position of the waypoint if nothing is recorded.</returns>
+    /// <remarks>It can be later than the position of the waypoint, because data that has not changed is not written again.</remarks>
     public ulong GetLeadingJournalPosition(ref Waypoint waypoint)
         => this.data.GetLeadingPosition(ref waypoint);
 
+    /// <summary>
+    /// Records the journal position up to which all changes are included in a snapshot.
+    /// </summary>
+    /// <param name="waypoint">The waypoint of the snapshot. It is not changed.</param>
+    /// <param name="leadingJournalPosition">The position up to which all changes are included.</param>
+    /// <returns>The later one of the specified position and the position of the waypoint.</returns>
     public ulong SetLeadingJournalPosition(ref Waypoint waypoint, ulong leadingJournalPosition)
         => this.data.SetLeadingPosition(ref waypoint, leadingJournalPosition);
 

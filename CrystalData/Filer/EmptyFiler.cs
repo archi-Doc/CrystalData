@@ -3,10 +3,13 @@
 namespace CrystalData.Filer;
 
 /// <summary>
-/// Provides a no-op filer for configurations that intentionally disable file persistence.
+/// A filer without files, which is used for <see cref="EmptyFileConfiguration"/>: writing and deleting succeed without an effect, and reading returns <see cref="CrystalResult.NotFound"/>.
 /// </summary>
 public partial class EmptyFiler : IFiler
 {
+    /// <summary>
+    /// Gets the shared instance.
+    /// </summary>
     public static readonly EmptyFiler Default = new();
 
     bool IFiler.SupportsPartialWrite => true;

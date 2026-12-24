@@ -6,13 +6,35 @@ using Tinyhand.IO;
 namespace CrystalData;
 
 /// <summary>
-/// Provides helpers for reconstructing structural data from journal records.
+/// Restores data from the records of a journal. CrystalData calls it while loading; applications usually do not use it.
 /// </summary>
 public static class JournalExtensions
 {
+    /// <summary>
+    /// Applies the records between two positions to an object.
+    /// </summary>
+    /// <typeparam name="TData">The type of the object.</typeparam>
+    /// <param name="journal">The journal.</param>
+    /// <param name="startPosition">The position of the first record, usually the position of the snapshot. If it is 0, no record is applied.</param>
+    /// <param name="upperLimit">The position after the last record, or 0 for all records.</param>
+    /// <param name="data">The object. It is changed directly.</param>
+    /// <param name="plane">The number that identifies the crystal in the journal, see <see cref="Waypoint.Plane"/>.</param>
+    /// <param name="pointId">The identifier of a storage point, or 0 for the data of a crystal.</param>
+    /// <returns>The restored object, which can be a different instance, or <see langword="null"/> if the journal could not be read or applied.</returns>
     public static Task<object?> RestoreData<TData>(this IJournal journal, ulong startPosition, ulong upperLimit, TData data, uint plane, ulong pointId = 0)
         => RestoreData(journal, startPosition, upperLimit, data, TinyhandTypeIdentifier.GetTypeIdentifier<TData>(), plane, pointId);
 
+    /// <summary>
+    /// Applies the records between two positions to an object whose type is only known at run time.
+    /// </summary>
+    /// <param name="journal">The journal.</param>
+    /// <param name="startPosition">The position of the first record, usually the position of the snapshot. If it is 0, no record is applied.</param>
+    /// <param name="upperLimit">The position after the last record, or 0 for all records.</param>
+    /// <param name="originalData">The object. It is changed directly.</param>
+    /// <param name="typeIdentifier">The identifier of the type, see <see cref="StoragePoint{TData}.TypeIdentifier"/>.</param>
+    /// <param name="plane">The number that identifies the crystal in the journal, see <see cref="Waypoint.Plane"/>.</param>
+    /// <param name="pointId">The identifier of a storage point, or 0 for the data of a crystal.</param>
+    /// <returns>The restored object, which can be a different instance, or <see langword="null"/> if the journal could not be read or applied.</returns>
     public static async Task<object?> RestoreData(this IJournal journal, ulong startPosition, ulong upperLimit, object? originalData, uint typeIdentifier, uint plane, ulong pointId = 0)
     {
         var data = originalData;

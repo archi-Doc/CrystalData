@@ -5,7 +5,7 @@ using Arc;
 namespace CrystalData.Filer;
 
 /// <summary>
-/// Manages primary and backup crystal files, including snapshot histories.
+/// Saves and loads the snapshots of one crystal, including the history files and the backup. It is used by crystals; applications use <see cref="ICrystal{TData}"/>.
 /// </summary>
 public class CrystalFiler
 {
@@ -578,6 +578,9 @@ public class CrystalFiler
 
     #region PropertyAndField
 
+    /// <summary>
+    /// Gets the control.
+    /// </summary>
     public CrystalControl CrystalControl { get; }
 
     private readonly ILogger logger;
@@ -586,12 +589,19 @@ public class CrystalFiler
     private Output? backup;
     private bool hasPreviousFiles; // Whether the data was loaded from the files saved before the histories were enabled or disabled.
 
+    /// <summary>
+    /// Gets a value indicating whether each save writes a new file, see <see cref="CrystalConfiguration.NumberOfHistoryFiles"/>.
+    /// </summary>
     public bool HasHistoryFiles => this.configuration.HasHistoryFiles;
 
     internal Output? Main => this.main;
 
     #endregion
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="CrystalFiler"/> class.
+    /// </summary>
+    /// <param name="crystalControl">The control.</param>
     public CrystalFiler(CrystalControl crystalControl)
     {
         this.CrystalControl = crystalControl;
@@ -599,6 +609,12 @@ public class CrystalFiler
         this.logger = this.CrystalControl.LogUnit.RootLogService.GetLogger<CrystalFiler>();
     }
 
+    /// <summary>
+    /// Checks the locations of the main file and the backup, and lists the existing snapshots. Call it before the other methods.
+    /// </summary>
+    /// <param name="param">The context of the preparation.</param>
+    /// <param name="configuration">The settings of the crystal.</param>
+    /// <returns><see cref="CrystalResult.Success"/>, or the reason of the first failure.</returns>
     public async Task<CrystalResult> PrepareAndCheck(PrepareParam param, CrystalConfiguration configuration)
     {
         this.configuration = configuration;
@@ -633,6 +649,12 @@ public class CrystalFiler
         return result;
     }
 
+    /// <summary>
+    /// Writes a snapshot to the main file and the backup.
+    /// </summary>
+    /// <param name="rentedMemory">The serialized data. The caller keeps its reference.</param>
+    /// <param name="waypoint">The journal position and the hash of the data, which become a part of the file name.</param>
+    /// <returns><see cref="CrystalResult.Success"/> if both files were written; otherwise, the reason of the first failure.</returns>
     public async Task<CrystalResult> Save(BytePool.RentedReadOnlyMemory rentedMemory, Waypoint waypoint)
     {
         if (this.main is null)
@@ -663,6 +685,10 @@ public class CrystalFiler
         return result;
     }
 
+    /// <summary>
+    /// Deletes the oldest snapshots, so that <see cref="CrystalConfiguration.NumberOfHistoryFiles"/> files are left.
+    /// </summary>
+    /// <returns><see cref="CrystalResult.Success"/>, or the reason of the first failure.</returns>
     public async Task<CrystalResult> LimitNumberOfFiles()
     {
         if (this.main is null)
@@ -683,6 +709,15 @@ public class CrystalFiler
         return result;
     }
 
+    /// <summary>
+    /// Loads the latest valid snapshot from the main file or the backup.
+    /// </summary>
+    /// <typeparam name="TData">The data type.</typeparam>
+    /// <param name="param">The context of the preparation, including the query that is asked if the backup is newer.</param>
+    /// <param name="formatHint">The format that is tried first. The other format is tried afterwards.</param>
+    /// <param name="singletonData">An existing object that receives the data, or <see langword="null"/> to create a new one.</param>
+    /// <returns>The result with the data, its waypoint, and the path of the loaded file.</returns>
+    /// <remarks><b>Snapshots that are damaged or cannot be deserialized are deleted.</b> A loaded backup is copied to the main location.</remarks>
     public async Task<(CrystalObjectResult<TData> Result, Waypoint Waypoint, string Path)> LoadLatest<TData>(PrepareParam param, SaveFormat formatHint, TData? singletonData)
         where TData : class, ITinyhandSerializable<TData>, ITinyhandReconstructable<TData>
     {
@@ -691,6 +726,10 @@ public class CrystalFiler
         return result;
     }
 
+    /// <summary>
+    /// Deletes all snapshots of the main file and the backup.
+    /// </summary>
+    /// <returns><see cref="CrystalResult.Success"/>, or the reason of the first failure.</returns>
     public async Task<CrystalResult> DeleteAll()
     {
         if (this.main is null)

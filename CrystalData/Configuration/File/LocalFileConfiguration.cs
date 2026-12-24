@@ -3,13 +3,20 @@
 namespace CrystalData;
 
 /// <summary>
-/// Represents a local file path resolved against the configured data directory.
+/// Specifies a local file.
 /// </summary>
+/// <remarks>A relative path is combined with <see cref="CrystalOptions.DataDirectory"/>.</remarks>
+/// <example>
+/// <code>
+/// new LocalFileConfiguration("Data/App.th")    // In DataDirectory.
+/// new LocalFileConfiguration("C:/Data/App.th") // An absolute path.
+/// </code>
+/// </example>
 [TinyhandObject]
 public partial record LocalFileConfiguration : FileConfiguration
 {
     /// <summary>
-    /// Initializes a new instance of the <see cref="LocalFileConfiguration"/> class.
+    /// Initializes a new instance of the <see cref="LocalFileConfiguration"/> class with an empty path. A crystal then uses the name of its data type as the file name.
     /// </summary>
     public LocalFileConfiguration()
         : base()
@@ -17,26 +24,19 @@ public partial record LocalFileConfiguration : FileConfiguration
     }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="LocalFileConfiguration"/> class with the specified file path.
+    /// Initializes a new instance of the <see cref="LocalFileConfiguration"/> class.
     /// </summary>
-    /// <param name="file">The file path.</param>
+    /// <param name="file">The path of the file, relative to <see cref="CrystalOptions.DataDirectory"/> or absolute.</param>
     public LocalFileConfiguration(string file)
         : base(file)
     {
     }
 
-    /// <summary>
-    /// Appends the specified suffix to the current path and returns a new <see cref="LocalFileConfiguration"/> instance.
-    /// </summary>
-    /// <param name="suffix">The suffix to append to the current path.</param>
-    /// <returns>A new <see cref="LocalFileConfiguration"/> with the appended path.</returns>
+    /// <inheritdoc/>
     public override LocalFileConfiguration AppendPath(string suffix)
         => new LocalFileConfiguration(this.Path + suffix);
 
-    /// <summary>
-    /// Returns a string that represents the current local file configuration.
-    /// </summary>
-    /// <returns>A string representation of the local file configuration.</returns>
+    /// <inheritdoc/>
     public override string ToString()
         => $"Local file: {this.Path}";
 }

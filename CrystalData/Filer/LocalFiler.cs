@@ -7,15 +7,26 @@ using CrystalData.Results;
 namespace CrystalData.Filer;
 
 /// <summary>
-/// Performs filer operations against the local file system.
+/// The filer for local files. Use <see cref="CrystalControl.ResolveFiler(FileConfiguration)"/> to get the shared instance.
 /// </summary>
+/// <remarks>Relative paths are combined with <see cref="CrystalOptions.DataDirectory"/>. Directories are created when a file is written.</remarks>
 public class LocalFiler : FilerBase, IFiler
 {
+    /// <summary>
+    /// Initializes a new instance of the <see cref="LocalFiler"/> class. It is called by <see cref="CrystalControl"/>.
+    /// </summary>
+    /// <param name="root">The root of the background tasks.</param>
     public LocalFiler(ExecutionRoot root)
         : base(root, 32, OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
     {
     }
 
+    /// <summary>
+    /// Checks whether a directory exists, and creates it if necessary.
+    /// </summary>
+    /// <param name="crystalControl">The control whose <see cref="CrystalOptions.DataDirectory"/> is the base of a relative path.</param>
+    /// <param name="directory">The path of the directory.</param>
+    /// <returns><see cref="AddStorageResult.Success"/>, or <see cref="AddStorageResult.WriteError"/> if the directory cannot be created.</returns>
     public static AddStorageResult CheckDirectory(CrystalControl crystalControl, string directory)
     {
         var result = CheckPath(crystalControl, directory);
@@ -72,9 +83,11 @@ public class LocalFiler : FilerBase, IFiler
         return CrystalResult.Success;
     }
 
+    /// <inheritdoc/>
     public override string ToString()
         => $"LocalFiler";
 
+    /// <inheritdoc/>
     protected override async Task ProcessJobAsync(FilerWork work, CancellationToken cancellationToken)
     {
         var tryCount = 0;
@@ -312,6 +325,7 @@ TryWrite:
 
     #endregion
 
+    /// <inheritdoc/>
     protected override string GetQueuePath(string path)
         => Path.GetFullPath(CrystalControl.GetRootedFile(this.CrystalControl, path));
 

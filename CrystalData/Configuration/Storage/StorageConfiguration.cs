@@ -3,8 +3,14 @@
 namespace CrystalData;
 
 /// <summary>
-/// Defines primary and optional backup directories for auxiliary storage.
+/// The base class of the configurations for the data of <see cref="StoragePoint{TData}"/> objects.
 /// </summary>
+/// <remarks>
+/// <see cref="SimpleStorageConfiguration"/>: a directory with one file for each storage point.<br/>
+/// <see cref="GlobalStorageConfiguration"/>: the storage in <see cref="CrystalOptions.GlobalStorage"/>.<br/>
+/// <see cref="EmptyStorageConfiguration"/>: no storage.<br/>
+/// Configurations with the same <see cref="DirectoryConfiguration"/> share one storage, so the other settings must be equal, too.
+/// </remarks>
 [TinyhandUnion("EmptyStorage", typeof(EmptyStorageConfiguration))]
 [TinyhandUnion("SimpleStorage", typeof(SimpleStorageConfiguration))]
 [TinyhandUnion("GlobalStorage", typeof(GlobalStorageConfiguration))]
@@ -13,15 +19,21 @@ public abstract partial record StorageConfiguration
     #region MainDirectoryComparer
 
     /// <summary>
-    /// Compares storage configurations by their primary directory.
+    /// Compares storage configurations by <see cref="StorageConfiguration.DirectoryConfiguration"/> only.
     /// </summary>
     public class MainDirectoryComparer : IEqualityComparer<StorageConfiguration>
     {
         /// <summary>
-        /// Gets the singleton instance of <see cref="MainDirectoryComparer"/>.
+        /// Gets the shared instance.
         /// </summary>
         public static readonly MainDirectoryComparer Instance = new();
 
+        /// <summary>
+        /// Determines whether two configurations have the same primary directory.
+        /// </summary>
+        /// <param name="x">The first configuration.</param>
+        /// <param name="y">The second configuration.</param>
+        /// <returns><see langword="true"/> if the directories are equal, or both configurations are <see langword="null"/>; otherwise, <see langword="false"/>.</returns>
         public bool Equals(StorageConfiguration? x, StorageConfiguration? y)
         {
             if (ReferenceEquals(x, y))
@@ -36,6 +48,11 @@ public abstract partial record StorageConfiguration
             return x.DirectoryConfiguration.Equals(y.DirectoryConfiguration);
         }
 
+        /// <summary>
+        /// Returns the hash code of the primary directory.
+        /// </summary>
+        /// <param name="obj">The configuration.</param>
+        /// <returns>The hash code.</returns>
         public int GetHashCode(StorageConfiguration obj)
         {
             return obj.DirectoryConfiguration.GetHashCode();
@@ -47,8 +64,8 @@ public abstract partial record StorageConfiguration
     /// <summary>
     /// Initializes a new instance of the <see cref="StorageConfiguration"/> class.
     /// </summary>
-    /// <param name="directoryConfiguration">The primary directory configuration for storage.</param>
-    /// <param name="backupDirectoryConfiguration">The optional backup directory configuration.</param>
+    /// <param name="directoryConfiguration">The directory of the storage.</param>
+    /// <param name="backupDirectoryConfiguration">The directory for the second copy, or <see langword="null"/> to use <see cref="CrystalOptions.DefaultBackupDirectory"/>.</param>
     public StorageConfiguration(DirectoryConfiguration directoryConfiguration, DirectoryConfiguration? backupDirectoryConfiguration = null)
     {
         this.DirectoryConfiguration = directoryConfiguration;
@@ -56,21 +73,21 @@ public abstract partial record StorageConfiguration
     }
 
     /// <summary>
-    /// Gets the primary directory configuration for storage.
+    /// Gets the directory of the storage. Do not put other files in it, because it is deleted together with the crystal.
     /// </summary>
     [Key("Directory")]
     public DirectoryConfiguration DirectoryConfiguration { get; init; }
 
     /// <summary>
-    /// Gets the optional backup directory configuration.
+    /// Gets the directory for the second copy, or <see langword="null"/> to use <see cref="CrystalOptions.DefaultBackupDirectory"/>.
     /// </summary>
     [Key("BackupDirectory")]
     public DirectoryConfiguration? BackupDirectoryConfiguration { get; init; }
 
     /// <summary>
-    /// Gets the number of file histories (snapshots).<br/>
-    /// Default value is 1.
+    /// Gets the number of versions to keep of each storage point: 1 (default) to 3.
     /// </summary>
+    /// <remarks>With older versions and a journal, a damaged file can be rebuilt.</remarks>
     [MemberNameAsKey]
     public int NumberOfHistoryFiles { get; init; } = 1;
 }

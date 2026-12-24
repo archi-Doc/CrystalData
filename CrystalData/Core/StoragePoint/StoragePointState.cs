@@ -3,33 +3,32 @@
 namespace CrystalData;
 
 /// <summary>
-/// Represents the state of a <see cref="StoragePoint{TData}"/>.
+/// Describes the states of the data of a <see cref="StoragePoint{TData}"/>. It is not used by the API at present.
 /// </summary>
 public enum StoragePointState
 {
     /// <summary>
-    /// The function of <see cref="StoragePoint{TData}" /> is disabled, and the process is bypassed as is.
+    /// The crystal has no storage. The data is a part of the crystal.
     /// </summary>
     Disabled,
 
     /// <summary>
-    /// The data is stored on storage and is not loaded into memory.
+    /// The data is in the storage, and not in memory.
     /// </summary>
     OnStorage,
 
     /// <summary>
-    /// The data is loaded in memory.
+    /// The data is in memory.
     /// </summary>
     InMemory,
 
     /// <summary>
-    /// The data is loaded in memory and exclusively locked.
+    /// The data is in memory, and locked.
     /// </summary>
     Locked,
 
     /// <summary>
-    /// The data has been unloaded and is no longer available.<br/>
-    /// This is intended for data persistence at application shutdown.
+    /// The storage has been shut down.
     /// </summary>
     Rip,
 }

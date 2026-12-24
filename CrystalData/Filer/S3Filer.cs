@@ -10,18 +10,31 @@ using CrystalData.Results;
 namespace CrystalData.Filer;
 
 /// <summary>
-/// Performs filer operations against objects in an Amazon S3 bucket.
+/// The filer for one bucket of Amazon S3. Use <see cref="CrystalControl.ResolveFiler(FileConfiguration)"/> to get the shared instance of a bucket.
 /// </summary>
+/// <remarks>
+/// The access key comes from <see cref="IStorageKey"/>, and the region and the endpoint from the settings of the AWS SDK.<br/>
+/// Only whole objects can be written. To check the access, an empty object named <c>Write.test</c> is written to each directory.
+/// </remarks>
 public class S3Filer : FilerBase, IFiler
 {// Vault: S3Bucket/BucketName "AccessKeyId=SecretAccessKey"
     private const string WriteTestFile = "Write.test";
     private const int MaxWriteAttempts = 2;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="S3Filer"/> class without a bucket.
+    /// </summary>
+    /// <param name="root">The root of the background tasks.</param>
     public S3Filer(ExecutionRoot root)
         : base(root)
     {
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="S3Filer"/> class. It is called by <see cref="CrystalControl"/>.
+    /// </summary>
+    /// <param name="root">The root of the background tasks.</param>
+    /// <param name="bucket">The name of the bucket.</param>
     public S3Filer(ExecutionRoot root, string bucket)
         : this(root)
     {
@@ -38,6 +51,7 @@ public class S3Filer : FilerBase, IFiler
         return AddStorageResult.Success;
     }*/
 
+    /// <inheritdoc/>
     public override string ToString()
         => $"S3Filer Bucket: {this.bucket}";
 
@@ -109,6 +123,7 @@ NoAccess:
         return CrystalResult.NoAccess;
     }
 
+    /// <inheritdoc/>
     protected override async Task ProcessJobAsync(FilerWork work, CancellationToken cancellationToken)
     {
         if (this.client is not { } client)
@@ -358,6 +373,7 @@ RepeatList:
 
     bool IFiler.SupportsPartialWrite => false;
 
+    /// <inheritdoc/>
     protected override void Dispose(bool disposing)
     {
         if (disposing)

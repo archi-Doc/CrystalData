@@ -14,12 +14,17 @@ namespace CrystalData.Internal;
 #pragma warning disable SA1401 // Fields should be private
 
 /// <summary>
-/// Stores the metadata and synchronization state for one independently persisted value.
+/// The internal state of a storage point: its data, its versions, and its lock. Applications use <see cref="StoragePoint{TData}"/>.
 /// </summary>
 [TinyhandObject(ExplicitKeysOnly = true)]
 [ValueLinkObject]
 public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IStructuralRoot, IDataUnlocker, IEquatable<StorageObject>
-{// object:(16), protectionState:4, pointId:8, typeIdentifier:4, storageId:24x3, storageMap:8, onMemoryPrevious:8, onMemoryNext:8, saveQueueTime:4, saveQueuePrevious:8, saveQueueNext:8, data:8, owner:8, size:4, recordState:4, unsavedPosition:8, Goshujin:8, Link:4+4, SemaphoreLock:39
+{
+    // object:(16), protectionState:4, pointId:8, typeIdentifier:4, storageId:24x3, storageMap:8, onMemoryPrevious:8, onMemoryNext:8, saveQueueTime:4, saveQueuePrevious:8, saveQueueNext:8, data:8, owner:8, size:4, recordState:4, unsavedPosition:8, Goshujin:8, Link:4+4, SemaphoreLock:39
+
+    /// <summary>
+    /// The maximum number of versions for each storage point.
+    /// </summary>
     public const int MaxHistories = 3;
     private const uint RecordAdding = 1;
     private const uint RecordAdded = 0x100;
@@ -66,28 +71,40 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
     private uint recordState; // Interlocked: the number of journal records being added (lower 8 bits), and the number of changes and records added (upper 24 bits).
     private ulong unsavedPosition; // Interlocked: the journal position of the first change that is not reflected in the latest storage file (0: none).
 
+    /// <inheritdoc/>
     public IStructuralRoot? StructuralRoot
     {
         get => this;
         set { }
     }
 
+    /// <inheritdoc/>
     public IStructuralObject? StructuralParent
     {
         get => default;
         set { }
     }
 
+    /// <inheritdoc/>
     public int StructuralKey
     {
         get => -1;
         set { }
     }
 
+    /// <summary>
+    /// Gets the identifier of the storage point.
+    /// </summary>
     public ulong PointId => this.pointId;
 
+    /// <summary>
+    /// Gets the identifier of the data type.
+    /// </summary>
     public uint TypeIdentifier => this.typeIdentifier;
 
+    /// <summary>
+    /// Gets the estimated size of the data in memory, in bytes.
+    /// </summary>
     public int Size => this.size;
 
     internal StorageControl storageControl => this.storageMap.StorageControl;
@@ -122,7 +139,7 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
     internal bool IsNotLockable => this.dataControlState.HasFlag(DataControlState.NotLockable);
 
     /// <summary>
-    /// Gets a value indicating whether this object is deleted/obsolete according to its protection state.
+    /// Gets a value indicating whether the data has been deleted.
     /// </summary>
     public bool IsDeleted => ObjectProtectionStateHelper.IsObsolete(this.protectionState);
 
@@ -346,6 +363,9 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
         }
     }
 
+    /// <summary>
+    /// Releases the lock. It is called by <see cref="DataScope{TData}"/>.
+    /// </summary>
     public void Unlock()
     {// Lock:this
         // Protected -> Unprotected
@@ -354,6 +374,10 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
         this.Exit();
     }
 
+    /// <summary>
+    /// Releases the lock, and marks the data as deleted. It is called by <see cref="DataScope{TData}"/>.
+    /// </summary>
+    /// <returns><see langword="true"/> if the data was marked; <see langword="false"/> if it had been deleted before.</returns>
     public bool UnlockAndDelete()
     {// Lock:this
         // -> Deleted
@@ -363,9 +387,18 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
         return deleted;
     }
 
+    /// <summary>
+    /// Returns the identifiers of the storage point and its versions as text.
+    /// </summary>
+    /// <returns>The text for logs and messages.</returns>
     public override string ToString()
         => $"PointId={this.pointId}, TypeIdentifier={this.typeIdentifier}, {this.storageId0}, {this.storageId1}, {this.storageId2}";
 
+    /// <summary>
+    /// Determines whether two objects have the same identifiers and versions. The data is not compared.
+    /// </summary>
+    /// <param name="other">The other object.</param>
+    /// <returns><see langword="true"/> if the objects are equal; otherwise, <see langword="false"/>.</returns>
     public bool Equals(StorageObject? other)
     {
         if (other is null)
@@ -380,6 +413,7 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
             this.storageId2.Equals(ref other.storageId2);
     }
 
+    /// <inheritdoc/>
     public override int GetHashCode()
         => (int)this.pointId;
 

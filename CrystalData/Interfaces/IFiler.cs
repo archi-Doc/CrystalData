@@ -3,91 +3,153 @@
 namespace CrystalData.Filer;
 
 /// <summary>
-/// Defines asynchronous file operations for caller-supplied paths.
+/// Accesses the files of one location (the local file system, or one bucket of Amazon S3). Applications usually use <see cref="ISingleFiler"/>.
 /// </summary>
 /// <remarks>
-/// Return memory obtained from reads after use. Writes share the supplied pooled memory;
-/// callers retain their own reference and must not modify the bytes while a write is pending.
-/// A timeout stops waiting and may leave the queued operation running.
+/// Get an instance with <see cref="CrystalControl.ResolveFiler(FileConfiguration)"/>, and call <see cref="PrepareAndCheck(PrepareParam, PathConfiguration)"/> first.<br/>
+/// <b>Reading</b>: call <see cref="CrystalMemoryOwnerResult.Return"/> once after the data has been used.<br/>
+/// <b>Writing</b>: do not change the bytes until the operation has completed. The caller keeps its own reference to pooled memory, and must still return it.<br/>
+/// The operations on one path are executed in the order of the calls; operations on different paths can be executed at the same time.
+/// Failures are returned as <see cref="CrystalResult"/>, not thrown. After a timeout, the result is <see cref="CrystalResult.Aborted"/>, but the operation can still be completed in the background.
 /// </remarks>
 public interface IFiler
 {
+    /// <summary>
+    /// Gets a value indicating whether a part of a file can be written: <see langword="true"/> for local files, <see langword="false"/> for Amazon S3.
+    /// </summary>
     bool SupportsPartialWrite { get; }
 
     /// <summary>
-    /// Prepare the filer and check if the path is valid.<br/>
-    /// This method may be called multiple times.
+    /// Checks that the location of a path can be used, and creates the directory if necessary. It can be called repeatedly.
     /// </summary>
-    /// <param name="param"><see cref="PrepareParam"/>.</param>
-    /// <param name="configuration"><see cref="PathConfiguration"/>.</param>
-    /// <returns><see cref="CrystalResult"/>.</returns>
+    /// <param name="param">The context of the preparation.</param>
+    /// <param name="configuration">The path to check.</param>
+    /// <returns><see cref="CrystalResult.Success"/>, or <see cref="CrystalResult.NoAccess"/> if the directory or the bucket cannot be used.</returns>
     Task<CrystalResult> PrepareAndCheck(PrepareParam param, PathConfiguration configuration);
 
+    /// <summary>
+    /// Waits until all queued operations have been completed.
+    /// </summary>
+    /// <param name="terminate"><see langword="true"/> to stop the filer afterwards. It cannot be used again.</param>
+    /// <returns>A task that completes when the queue is empty. Failures of the operations are not reported.</returns>
     Task FlushAsync(bool terminate);
 
+    /// <summary>
+    /// Reads a file or a part of it.
+    /// </summary>
+    /// <param name="path">The path of the file.</param>
+    /// <param name="offset">The position of the first byte. It is ignored if <paramref name="length"/> is negative.</param>
+    /// <param name="length">The number of bytes, or -1 to read the whole file.</param>
+    /// <param name="timeout">The maximum time to wait, or <see cref="Timeout.InfiniteTimeSpan"/>.</param>
+    /// <returns>
+    /// The result and the data. Call <see cref="CrystalMemoryOwnerResult.Return"/> once after a success.<br/>
+    /// <see cref="CrystalResult.NotFound"/>: the file does not exist.
+    /// <see cref="CrystalResult.CorruptedData"/> or <see cref="CrystalResult.FileOperationError"/>: the file is shorter than requested, or cannot be read.
+    /// </returns>
     Task<CrystalMemoryOwnerResult> ReadAsync(string path, long offset, int length, TimeSpan timeout);
 
     /// <summary>
-    /// Queues a write. A result of <see cref="CrystalResult.Started"/> acknowledges submission, not persistence.
+    /// Starts to write a file, and returns without waiting. Failures are not reported.
     /// </summary>
-    /// <param name="path">The file path.</param>
-    /// <param name="offset">The byte offset at which to write.</param>
-    /// <param name="dataToBeShared">The pooled memory to share with the queued operation.</param>
-    /// <param name="truncate">Whether to truncate the file after the written bytes.</param>
-    /// <returns>The submission result.</returns>
+    /// <param name="path">The path of the file.</param>
+    /// <param name="offset">The position of the first byte. It must be 0 for Amazon S3.</param>
+    /// <param name="dataToBeShared">The data. Do not change the bytes until the operation has completed.</param>
+    /// <param name="truncate"><see langword="true"/> (default) to remove the bytes after the written data. It must be <see langword="true"/> for Amazon S3.</param>
+    /// <returns><see cref="CrystalResult.Started"/>, which does not mean that the data has been written, or <see cref="CrystalResult.NoPartialWriteSupport"/>.</returns>
     CrystalResult WriteAndForget(string path, long offset, BytePool.RentedReadOnlyMemory dataToBeShared, bool truncate = true);
 
+    /// <summary>
+    /// Writes a file or a part of it. The file and its directory are created if necessary.
+    /// </summary>
+    /// <param name="path">The path of the file.</param>
+    /// <param name="offset">The position of the first byte. It must be 0 for Amazon S3.</param>
+    /// <param name="dataToBeShared">The data. Do not change the bytes until the operation has completed.</param>
+    /// <param name="timeout">The maximum time to wait, or <see cref="Timeout.InfiniteTimeSpan"/>.</param>
+    /// <param name="truncate"><see langword="true"/> (default) to remove the bytes after the written data. It must be <see langword="true"/> for Amazon S3.</param>
+    /// <returns>
+    /// <see cref="CrystalResult.Success"/> if the data was written, <see cref="CrystalResult.NoPartialWriteSupport"/> if the location cannot write a part of a file, or the reason of the failure.
+    /// </returns>
     Task<CrystalResult> WriteAsync(string path, long offset, BytePool.RentedReadOnlyMemory dataToBeShared, TimeSpan timeout, bool truncate = true);
 
     /// <summary>
-    /// Queues deletion of the file. A result of <see cref="CrystalResult.Started"/> acknowledges submission only.
+    /// Starts to delete a file, and returns without waiting. Failures are not reported.
     /// </summary>
-    /// <param name="path">The file path.</param>
-    /// <returns><see cref="CrystalResult"/>.</returns>
+    /// <param name="path">The path of the file.</param>
+    /// <returns><see cref="CrystalResult.Started"/>, which does not mean that the file has been deleted.</returns>
     CrystalResult DeleteAndForget(string path);
 
+    /// <summary>
+    /// Deletes a file.
+    /// </summary>
+    /// <param name="path">The path of the file.</param>
+    /// <param name="timeout">The maximum time to wait, or <see cref="Timeout.InfiniteTimeSpan"/>.</param>
+    /// <returns><see cref="CrystalResult.Success"/> if the file was deleted or does not exist; otherwise, the reason of the failure.</returns>
     Task<CrystalResult> DeleteAsync(string path, TimeSpan timeout);
 
+    /// <summary>
+    /// Deletes a directory.
+    /// </summary>
+    /// <param name="path">The path of the directory.</param>
+    /// <param name="recursive">
+    /// <see langword="true"/> to delete the directory and everything in it.
+    /// <see langword="false"/> to delete it only if it contains no files, also not in its subdirectories. This has no effect in Amazon S3, which has no empty directories.
+    /// </param>
+    /// <param name="timeout">The maximum time to wait, or <see cref="Timeout.InfiniteTimeSpan"/>.</param>
+    /// <returns>
+    /// <see cref="CrystalResult.Success"/> if the directory was deleted or does not exist; otherwise, the reason of the failure, such as <see cref="CrystalResult.FileOperationError"/> if it is not empty.
+    /// </returns>
     Task<CrystalResult> DeleteDirectoryAsync(string path, bool recursive, TimeSpan timeout);
 
     /// <summary>
-    /// List files and directories matching the path.
+    /// Lists the files and directories in a directory. Subdirectories are not searched.
     /// </summary>
-    /// <param name="path">Specify the path of the search criteria.<br/>
-    /// Directory: "Directory/"<br/>
-    /// Directory and prefix: "Directory/Prefix".</param>
-    /// <param name="timeout">A <see cref="TimeSpan"/> that represents the number of milliseconds to wait, or a <see cref="TimeSpan"/> that represents -1 milliseconds to wait indefinitely.</param>
-    /// <returns>A list of directories and files that match the search criteria.</returns>
+    /// <param name="path">
+    /// The directory and a separator, for example <c>Directory/</c>. With a text after the last separator, for example <c>Directory/Prefix</c>, only the names that start with it are listed.
+    /// </param>
+    /// <param name="timeout">The maximum time to wait, or <see cref="Timeout.InfiniteTimeSpan"/>.</param>
+    /// <returns>The files and directories. After a failure, the list can be empty or incomplete; use <see cref="TryListAsync(string, TimeSpan)"/> to detect it.</returns>
     Task<List<PathInformation>> ListAsync(string path, TimeSpan timeout);
 
     /// <summary>
-    /// List files and directories matching the path, reporting a failure instead of an incomplete list.
+    /// Lists the files and directories in a directory, and reports failures. Subdirectories are not searched.
     /// </summary>
-    /// <param name="path">Specify the path of the search criteria.<br/>
-    /// Directory: "Directory/"<br/>
-    /// Directory and prefix: "Directory/Prefix".</param>
-    /// <param name="timeout">A <see cref="TimeSpan"/> that represents the number of milliseconds to wait, or a <see cref="TimeSpan"/> that represents -1 milliseconds to wait indefinitely.</param>
-    /// <returns>The result and the directories and files that match the search criteria. A missing directory is an empty list, not a failure.</returns>
+    /// <param name="path">
+    /// The directory and a separator, for example <c>Directory/</c>. With a text after the last separator, for example <c>Directory/Prefix</c>, only the names that start with it are listed.
+    /// </param>
+    /// <param name="timeout">The maximum time to wait, or <see cref="Timeout.InfiniteTimeSpan"/>.</param>
+    /// <returns>The result, and the files and directories. If the directory does not exist, the result is <see cref="CrystalResult.Success"/>, and the list is empty.</returns>
     async Task<(CrystalResult Result, List<PathInformation> List)> TryListAsync(string path, TimeSpan timeout)
         => (CrystalResult.Success, await this.ListAsync(path, timeout).ConfigureAwait(false));
 
     #region InfiniteTimeout
 
+    /// <inheritdoc cref="ReadAsync(string, long, int, TimeSpan)"/>
+    /// <remarks>This overload waits without a timeout.</remarks>
     Task<CrystalMemoryOwnerResult> ReadAsync(string path, long offset, int length)
         => this.ReadAsync(path, offset, length, Timeout.InfiniteTimeSpan);
 
+    /// <inheritdoc cref="WriteAsync(string, long, BytePool.RentedReadOnlyMemory, TimeSpan, bool)"/>
+    /// <remarks>This overload waits without a timeout.</remarks>
     Task<CrystalResult> WriteAsync(string path, long offset, BytePool.RentedReadOnlyMemory dataToBeShared, bool truncate = true)
         => this.WriteAsync(path, offset, dataToBeShared, Timeout.InfiniteTimeSpan, truncate);
 
+    /// <inheritdoc cref="DeleteAsync(string, TimeSpan)"/>
+    /// <remarks>This overload waits without a timeout.</remarks>
     Task<CrystalResult> DeleteAsync(string path)
         => this.DeleteAsync(path, Timeout.InfiniteTimeSpan);
 
+    /// <inheritdoc cref="DeleteDirectoryAsync(string, bool, TimeSpan)"/>
+    /// <remarks>This overload waits without a timeout.</remarks>
     Task<CrystalResult> DeleteDirectoryAsync(string path, bool recursive)
         => this.DeleteDirectoryAsync(path, recursive, Timeout.InfiniteTimeSpan);
 
+    /// <inheritdoc cref="ListAsync(string, TimeSpan)"/>
+    /// <remarks>This overload waits without a timeout.</remarks>
     Task<List<PathInformation>> ListAsync(string path)
     => this.ListAsync(path, Timeout.InfiniteTimeSpan);
 
+    /// <inheritdoc cref="TryListAsync(string, TimeSpan)"/>
+    /// <remarks>This overload waits without a timeout.</remarks>
     Task<(CrystalResult Result, List<PathInformation> List)> TryListAsync(string path)
         => this.TryListAsync(path, Timeout.InfiniteTimeSpan);
 
