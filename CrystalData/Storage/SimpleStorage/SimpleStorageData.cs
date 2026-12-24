@@ -9,7 +9,7 @@ namespace CrystalData.Storage;
 /// Persists the file index and usage metadata for the built-in auxiliary storage.
 /// </summary>
 [TinyhandObject(Structural = true)]
-public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData>, ITinyhandCustomJournal
+public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData>, ITinyhandCustomJournal, IEquatableObject
 {
     public SimpleStorageData()
     {
@@ -126,6 +126,11 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
     {
         using (this.lockObject.EnterScope())
         {
+            if (!this.TryRemoveFile(file))
+            {
+                return false;
+            }
+
             if (((IStructuralObject)this).TryGetJournalWriter(out var root, out var writer, false))
             {
                 writer.Write(JournalRecordType.DeleteItem);
@@ -133,7 +138,7 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
                 root.AddJournalAndDispose(ref writer);
             }
 
-            return this.TryRemoveFile(file);
+            return true;
         }
     }
 
@@ -238,6 +243,9 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
 
         return true;
     }
+
+    bool IEquatableObject.ObjectEquals(object? otherObject)
+        => this.EqualsForTest(otherObject as SimpleStorageData); // The order of the serialized files depends on the history of the dictionary.
 
     bool ITinyhandCustomJournal.ReadCustomRecord(ref TinyhandReader reader)
     {

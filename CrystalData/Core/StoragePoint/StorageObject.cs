@@ -1,7 +1,9 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Threading;
+using Arc;
 using CrystalData.Journal;
 using Tinyhand.IO;
 
@@ -17,13 +19,20 @@ namespace CrystalData.Internal;
 [TinyhandObject(ExplicitKeysOnly = true)]
 [ValueLinkObject]
 public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IStructuralRoot, IDataUnlocker, IEquatable<StorageObject>
-{// object:(16), protectionState:4, pointId:8, typeIdentifier:4, storageId:24x3, storageMap:8, onMemoryPrevious:8, onMemoryNext:8, saveQueueTime:4, saveQueuePrevious:8, saveQueueNext:8, data:8, size:4, Goshujin:8, Link:4+4, SemaphoreLock:39
+{// object:(16), protectionState:4, pointId:8, typeIdentifier:4, storageId:24x3, storageMap:8, onMemoryPrevious:8, onMemoryNext:8, saveQueueTime:4, saveQueuePrevious:8, saveQueueNext:8, data:8, owner:8, size:4, recordState:4, unsavedPosition:8, Goshujin:8, Link:4+4, SemaphoreLock:39
     public const int MaxHistories = 3;
+    private const uint RecordAdding = 1;
+    private const uint RecordAdded = 0x100;
+    private const uint RecordAddingMask = RecordAdded - 1;
+    private const int MaxStoreAttempts = 3;
+    private const int RecordOverhead = 32; // The maximum length of a record other than its value: header(4), locators and plane(1 + 5, 1 + 9), type(1).
 
     #region FieldAndProperty
 
     internal DataControlState dataControlState; // Lock:StorageControl
     internal byte protectionState;
+    private bool isInlineDataUnrecorded; // Lock:this
+    private bool isReleaseSuspended; // Lock:this
 
     [Key(0)]
     [Link(Primary = true, Unique = true, Type = ChainType.Unordered, GenerateValue = false)]
@@ -51,7 +60,11 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
     internal StorageObject? saveQueueNext; // Lock:StorageControl
 
     private object? data; // Lock:this
+    private IStructuralObject? owner; // The storage point that holds this object, if the storage is disabled.
     internal int size; // Lock:StorageControl
+
+    private uint recordState; // Interlocked: the number of journal records being added (lower 8 bits), and the number of changes and records added (upper 24 bits).
+    private ulong unsavedPosition; // Interlocked: the journal position of the first change that is not reflected in the latest storage file (0: none).
 
     public IStructuralRoot? StructuralRoot
     {
@@ -81,6 +94,23 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
 
     internal bool IsEnabled => this.storageMap.IsEnabled;
 
+    internal bool HasData => this.data is not null;
+
+    /// <summary>
+    /// Gets a value indicating whether the data could not be released, and some of its collections may reject new writers until the release is completed.
+    /// </summary>
+    internal bool IsReleaseSuspended => this.isReleaseSuspended;
+
+    /// <summary>
+    /// Gets a value indicating whether the data can be restored from the journal or the storage file, if it was moved from the parent.
+    /// </summary>
+    internal bool IsRestorable => !this.isInlineDataUnrecorded || this.storageId0.IsValid;
+
+    /// <summary>
+    /// Gets the journal position of the first change that is not reflected in the latest storage file, or 0 if there is none.
+    /// </summary>
+    internal ulong UnsavedPosition => Volatile.Read(ref this.unsavedPosition);
+
     /// <summary>
     /// Gets a value indicating whether the in-memory <c>data</c> is pinned.
     /// </summary>
@@ -108,6 +138,26 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
         this.pointId = pointId;
         this.typeIdentifier = typeIdentifier;
         this.storageMap = storageMap;
+        Volatile.Write(ref this.owner, default);
+    }
+
+    /// <summary>
+    /// Sets the storage point that holds this object, so that the parent is saved when the data stored in it is changed.
+    /// </summary>
+    /// <param name="owner">The storage point.</param>
+    internal void SetOwner(IStructuralObject owner)
+    {
+        if (this.owner == owner || this.IsEnabled)
+        {
+            return;
+        }
+
+        this.owner = owner;
+        Interlocked.MemoryBarrier();
+        if (this.IsEnabled)
+        {// Moved to an enabled map: the object is saved independently, and must not keep the parent in memory.
+            this.owner = default;
+        }
     }
 
     internal async ValueTask<TData> PinData<TData>()
@@ -118,6 +168,11 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
             if (this.IsDeleted)
             {
                 throw new InvalidOperationException("Deleted storage points cannot be pinned.");
+            }
+
+            if (this.isReleaseSuspended)
+            {
+                await this.CompleteRelease().ConfigureAwait(false);
             }
 
             if (this.data is null)
@@ -236,6 +291,11 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
 
         try
         {
+            if (this.isReleaseSuspended)
+            {
+                await this.CompleteRelease().ConfigureAwait(false);
+            }
+
             if (this.data is null)
             {// PrepareAndLoad
                 await this.PrepareAndLoadInternal<TData>().ConfigureAwait(false);
@@ -264,17 +324,15 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
                 }
                 else
                 {// Create or GetOrCreate -> Reconstruct
-                    TData newData;
                     if (factory is null)
                     {
-                        newData = TinyhandSerializer.Reconstruct<TData>();
+                        this.SetDataInternal(TinyhandSerializer.Reconstruct<TData>(), false, default);
                     }
                     else
-                    {
-                        newData = factory(storagePoint);
+                    {// Unlike the default data, the created data is recorded, since subsequent records are based on it.
+                        this.SetDataInternal(factory(storagePoint), true, default);
                     }
 
-                    this.SetDataInternal(newData, false, default);
                     result = DataScopeResult.Created;
                 }
             }
@@ -366,18 +424,17 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
                 _ => throw new InvalidOperationException(),
             };
 
-            if (!storageId.IsValid)
-            {
+            if (!storageId.IsValid ||
+                !storage.StorageMap.IsReferenced(this.pointId, storageId.FileId))
+            {// Not stored, or the point was stored or deleted after the map was saved.
                 continue;
             }
 
-            var fileId = storageId.FileId;
-            var result = await storage.GetAsync(ref fileId).ConfigureAwait(false);
+            var result = await storage.GetObjectAsync(storageId.FileId, storageId.Hash).ConfigureAwait(false);
             object? currentData;
             try
             {
-                if (result.IsFailure ||
-                FarmHash.Hash64(result.Data.Span) != storageId.Hash)
+                if (result.IsFailure)
                 {
                     return false;
                 }
@@ -436,7 +493,53 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
 
     bool IStructuralRoot.TryGetJournalWriter(JournalType journalType, out TinyhandWriter writer)
     {
-        if (this.storageMap.CrystalControl?.Journal is { } journal &&
+        if (this.IsDeleted)
+        {// The point no longer exists in the map.
+            writer = default;
+            return false;
+        }
+
+        if (!ReplayScope.IsActive &&
+            this.TryGetJournalWriter(journalType, out _, out writer))
+        {
+            return true;
+        }
+
+        this.OnChanged(0); // Not recorded. AddToSaveQueue() is not called for some changes (e.g. changes of a collection).
+        writer = default;
+        return false;
+    }
+
+    ulong IStructuralRoot.AddJournalAndDispose(ref TinyhandWriter writer)
+    {
+        if (this.storageMap.CrystalControl?.Journal is { } journal)
+        {
+            Interlocked.Add(ref this.recordState, RecordAdding);
+            try
+            {
+                if (this.UnsavedPosition == 0)
+                {// Set before the record is added, so that the position never follows the record.
+                    Interlocked.CompareExchange(ref this.unsavedPosition, journal.GetCurrentPosition(), 0);
+                }
+
+                return journal.Add(ref writer);
+            }
+            finally
+            {
+                Interlocked.Add(ref this.recordState, RecordAdded - RecordAdding);
+                this.AddToSaveQueueOrOwner(0); // Some changes are only recorded (e.g. records of a collection), and do not call AddToSaveQueue().
+            }
+        }
+        else
+        {
+            return 0;
+        }
+    }
+
+    private bool TryGetJournalWriter(JournalType journalType, [NotNullWhen(true)] out IJournal? journal, out TinyhandWriter writer)
+    {
+        journal = this.storageMap.CrystalControl?.Journal;
+        if (journal is not null &&
             this.storageMap.CrystalObject is { } crystalObject)
         {
             journal.GetWriter(journalType, out writer);
@@ -454,15 +557,68 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
         }
     }
 
-    ulong IStructuralRoot.AddJournalAndDispose(ref TinyhandWriter writer)
+    /// <summary>
+    /// Records the latest storage file. The caller must hold the StorageControl lock, so that the map is not saved in between.
+    /// </summary>
+    internal void AddStorageJournal()
     {
-        if (this.storageMap.CrystalControl?.Journal is { } journal)
+        if (this.TryGetJournalWriter(JournalType.Record, out var journal, out var writer))
         {
-            return journal.Add(ref writer);
+            writer.Write(JournalRecordType.AddCustom);
+            TinyhandSerializer.SerializeObject(ref writer, this.storageId0);
+            journal.Add(ref writer);
         }
-        else
+    }
+
+    /// <summary>
+    /// Records the deletion of the point. The caller must hold the StorageControl lock, so that the map is not saved in between.
+    /// </summary>
+    internal void AddDeleteJournal()
+    {
+        if (this.TryGetJournalWriter(JournalType.Record, out var journal, out var writer))
         {
-            return 0;
+            writer.Write(JournalRecordType.Delete);
+            journal.Add(ref writer);
+        }
+    }
+
+    /// <summary>
+    /// Clears the unsaved position unless records were added while the data was being stored. The caller must hold the StorageControl lock.
+    /// </summary>
+    /// <param name="recordState">The record state obtained before the data was serialized.</param>
+    /// <param name="journalPosition">The journal position obtained before the data was serialized.</param>
+    internal void UpdateUnsavedPosition(uint recordState, ulong journalPosition)
+    {
+        if (this.UnsavedPosition == 0)
+        {
+            return;
+        }
+
+        if (this.IsUnchanged(recordState))
+        {// No record was added.
+            Interlocked.Exchange(ref this.unsavedPosition, 0);
+            if (this.IsUnchanged(recordState))
+            {
+                return;
+            }
+        }
+
+        // The records added while the data was being stored follow this position.
+        Interlocked.Exchange(ref this.unsavedPosition, journalPosition);
+    }
+
+    internal void LimitJournalPosition(ulong journalPosition)
+    {
+        Limit(ref this.storageId0);
+        Limit(ref this.storageId1);
+        Limit(ref this.storageId2);
+
+        void Limit(ref StorageId storageId)
+        {
+            if (storageId.JournalPosition.CircularCompareTo(journalPosition) > 0)
+            {
+                storageId = new(journalPosition, storageId.FileId, storageId.Hash);
+            }
         }
     }
 
@@ -477,14 +633,41 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
             }
         }*/
 
-        this.storageControl.AddToSaveQueue(this);
+        this.OnChanged(delaySeconds);
     }
+
+    private void OnChanged(int delaySeconds)
+    {
+        Interlocked.Add(ref this.recordState, RecordAdded); // Also makes the change visible to the thread that saves the data before the save queue is checked.
+        this.AddToSaveQueueOrOwner(delaySeconds);
+    }
+
+    private void AddToSaveQueueOrOwner(int delaySeconds)
+    {
+        if (this.IsEnabled)
+        {
+            this.storageControl.AddToSaveQueue(this);
+        }
+        else
+        {// The data is stored in the parent.
+            this.owner?.StructuralRoot?.AddToSaveQueue(delaySeconds);
+        }
+    }
+
+    private bool IsUnchanged(uint recordState)
+        => (recordState & RecordAddingMask) == 0 && Volatile.Read(ref this.recordState) == recordState;
 
     #endregion
 
     #region IStructuralObject
 
-    internal async Task<bool> StoreData(StoreMode storeMode)
+    /// <summary>
+    /// Saves the data and its children, and releases the data if requested.
+    /// </summary>
+    /// <param name="storeMode">The persistence and release mode.</param>
+    /// <param name="keepWritable">Whether the data continues to accept new writers if it cannot be released now.</param>
+    /// <returns>Whether the data was saved, and released if requested.</returns>
+    internal async Task<bool> StoreData(StoreMode storeMode, bool keepWritable = false)
     {
         if (storeMode == StoreMode.TryRelease)
         {
@@ -501,7 +684,7 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
 
         try
         {
-            return await this.StoreDataLocked(storeMode).ConfigureAwait(false);
+            return await this.StoreDataLocked(storeMode, keepWritable).ConfigureAwait(false);
         }
         finally
         {
@@ -509,33 +692,77 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
         }
     }
 
-    private async Task<bool> StoreDataLocked(StoreMode storeMode)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<bool> StoreDataLocked(StoreMode storeMode, bool keepWritable)
     {
-        var dataCopy = this.data;
-        if (dataCopy is null)
+        if (this.data is not { } dataCopy)
         {// A node without data can still be linked (e.g. TryGet() moved it to recent during a release), so it is unlinked to finish ReleaseObjects().
             this.ReleaseAfterStore(storeMode);
             return true;
         }
 
-        bool result = true;
-
         if (!this.IsEnabled)
         {// Storage disabled: the data is serialized inline in the parent, so it is the only copy and is not released here.
          // (It is released with the parent. Releasing it here loses it if the parent is not saved, e.g. another point is locked.)
             // Store children
-            if (dataCopy is IStructuralObject structuralObject)
-            {
-                if (!await structuralObject.StoreData(storeMode).ConfigureAwait(false))
-                {
-                    result = false;
-                }
-            }
-
-            return result;
+            return dataCopy is not IStructuralObject structuralObject ||
+                await structuralObject.StoreData(storeMode).ConfigureAwait(false);
         }
 
+        if (storeMode == StoreMode.StoreOnly || this.IsPinned)
+        {// Pinned data stays in memory, so its collections must not be released.
+            return (await this.StoreObject(dataCopy, StoreMode.StoreOnly).ConfigureAwait(false)).Result;
+        }
+
+        if (keepWritable && dataCopy is IRepeatableReadSemaphore semaphore)
+        {
+            using (semaphore.LockObject.EnterScope())
+            {
+                if (semaphore.IsValid && !semaphore.CanRelease)
+                {// Cannot release because a WriterClass is still present.
+                    return false;
+                }
+            }
+        }
+
+        var isUrgent = false;
+        try
+        {
+            for (var i = 1; true; i++)
+            {
+                var (result, recordState) = await this.StoreObject(dataCopy, storeMode).ConfigureAwait(false);
+                if (result && (this.IsUnchanged(recordState) || (storeMode == StoreMode.ForceRelease && i >= MaxStoreAttempts)))
+                {
+                    this.ReleaseAfterStore(storeMode);
+                    return true;
+                }
+                else if (!result || i >= MaxStoreAttempts)
+                {// A child is locked, or the data continues to be changed.
+                    isUrgent = true;
+                    return false;
+                }
+            }
+        }
+        finally
+        {
+            if (this.data is not null)
+            {
+                this.SuspendRelease(keepWritable, isUrgent);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Saves the data and its children.
+    /// </summary>
+    /// <param name="dataCopy">The data to be saved.</param>
+    /// <param name="storeMode">The persistence and release mode of the children.</param>
+    /// <returns>Whether the data was saved, and the record state obtained before the data was serialized.</returns>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<(bool Result, uint RecordState)> StoreObject(object dataCopy, StoreMode storeMode)
+    {
         // The journal position is obtained before serialization (as CrystalObject does), so that records added during the store are replayed.
+        var recordState = Volatile.Read(ref this.recordState);
         var currentPosition = this.storageMap.Journal is null ? Waypoint.ValidJournalPosition : this.storageMap.Journal.GetCurrentPosition();
 
         // Serialize and get hash.
@@ -547,11 +774,11 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
         }
 
         // Store children (code is redundant because it is placed after serialization)
-        if (dataCopy is IStructuralObject structuralObject2)
+        if (dataCopy is IStructuralObject structuralObject)
         {
-            if (!await structuralObject2.StoreData(storeMode).ConfigureAwait(false))
+            if (!await structuralObject.StoreData(storeMode).ConfigureAwait(false))
             {
-                return false;
+                return (false, recordState);
             }
         }
 
@@ -562,6 +789,7 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
             this.storageControl.SetStorageSize(this, dataSize);
         }
 
+        StorageId storageId = default;
         if (hash != this.storageId0.Hash)
         {// Different data
             // Put
@@ -573,23 +801,12 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
                 throw new IOException($"Failed to store storage point {this.pointId}: {putResult}.");
             }
 
-            var storageId = new StorageId(currentPosition, fileId, hash);
-
-            // Update storage id
-            this.storageMap.StorageControl.AddStorage(this, this.storageMap.Storage, storageId);
-
-            // Journal
-            if (((IStructuralObject)this).TryGetJournalWriter(out var root, out var writer, true) == true)
-            {
-                writer.Write(JournalRecordType.AddCustom);
-                TinyhandSerializer.SerializeObject(ref writer, storageId);
-                root.AddJournalAndDispose(ref writer);
-            }
+            storageId = new StorageId(currentPosition, fileId, hash);
         }
 
-        this.ReleaseAfterStore(storeMode);
-
-        return result;
+        // Update storage id and journal
+        this.storageControl.CompleteStore(this, storageId, recordState, currentPosition);
+        return (true, recordState);
     }
 
     private void ReleaseAfterStore(StoreMode storeMode)
@@ -598,6 +815,39 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
         {
             this.storageControl.Release(this, false);
             this.data = null;
+            this.isReleaseSuspended = false;
+        }
+    }
+
+    /// <summary>
+    /// Keeps the data that could not be released. Some of its collections may already reject new writers, so the release is completed later.
+    /// </summary>
+    private void SuspendRelease(bool keepWritable, bool isUrgent)
+    {// Lock:this
+        this.isReleaseSuspended = true;
+        if (keepWritable && this.data is IRepeatableReadSemaphore semaphore)
+        {// Releasing, or Obsolete if the write failed after the children were stored.
+            using (semaphore.LockObject.EnterScope())
+            {
+                semaphore.State = GoshujinState.Valid;
+            }
+        }
+
+        this.storageControl.AddToSaveQueue(this, isUrgent);
+    }
+
+    /// <summary>
+    /// Completes the suspended release, so that the data is loaded again and accepts new writers.
+    /// </summary>
+    private async Task CompleteRelease()
+    {// Lock:this
+        try
+        {
+            await this.StoreDataLocked(StoreMode.TryRelease, true).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {// The data is still available.
+            this.storageControl.Logger?.GetWriter(LogLevel.Error)?.Write(ex.Message);
         }
     }
 
@@ -615,60 +865,135 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
         => this.DeleteObject(forceDeleteAfter, true); // To record that a StoragePoint (StorageObject) has been deleted, the journal should be written except during journal replay.
 
     bool IStructuralObject.ProcessJournalRecord(ref TinyhandReader reader)
+        => this.ProcessJournalRecord(ref reader, 0, true);
+
+    /// <summary>
+    /// Applies a journal record to this object.
+    /// </summary>
+    /// <param name="reader">The reader positioned at the record.</param>
+    /// <param name="position">The journal position of the record, or 0 to restore only the storage files.</param>
+    /// <param name="includeMap">Whether the record was added after the map was saved.</param>
+    /// <returns><see langword="true"/> if the record was applied, or is already reflected in the data.</returns>
+    internal bool ProcessJournalRecord(ref TinyhandReader reader, ulong position, bool includeMap)
     {
         reader.TryPeekJournalRecord(out var record);
-        if (record == JournalRecordType.Key ||
-            record == JournalRecordType.Locator ||
-            record == JournalRecordType.AddItem ||
-            record == JournalRecordType.DeleteItem)
-        {// Key or Locator
-            this.PrepareForJournal();
-            if (this.data is IStructuralObject structuralObject)
+        if (record == JournalRecordType.Delete)
+        {// Delete storage (the records of child objects are added separately).
+            reader.Advance(1);
+            if (includeMap)
             {
-                return structuralObject.ProcessJournalRecord(ref reader);
+                ObjectProtectionStateHelper.ForceDelete(ref this.protectionState);
+                this.data = default;
+                this.storageMap.ClearReplayedPosition(this);
+                this.storageControl.EraseStorage(this, false);
             }
-            else
+
+            return true;
+        }
+        else if (record == JournalRecordType.AddCustom)
+        {// Storage id
+            reader.Advance(1);
+            if (includeMap)
             {
-                return false;
+                var storageId = TinyhandSerializer.DeserializeObject<StorageId>(ref reader);
+                this.storageControl.AddStorage(this, storageId);
+                if (this.storageMap.TryGetReplayedPosition(this, out var replayedPosition) &&
+                    replayedPosition.CircularCompareTo(storageId.JournalPosition) < 0)
+                {// The replayed changes are reflected in the storage file.
+                    this.unsavedPosition = 0;
+                    if (!this.IsStored())
+                    {// The file is loaded when necessary.
+                        this.storageMap.ClearReplayedPosition(this);
+                        this.storageControl.Release(this, false);
+                        this.data = default;
+                    }
+                }
             }
+
+            return true;
+        }
+        else if (record != JournalRecordType.Value &&
+            record != JournalRecordType.Key &&
+            record != JournalRecordType.Locator &&
+            record != JournalRecordType.AddItem &&
+            record != JournalRecordType.DeleteItem)
+        {
+            return false;
         }
 
+        if (position == 0 ||
+            position.CircularCompareTo(this.storageId0.JournalPosition) < 0)
+        {// The change is reflected in the storage file.
+            return true;
+        }
+
+        bool result;
         if (record == JournalRecordType.Value)
         {
             reader.Advance(1);
-            this.data = TinyhandTypeIdentifier.TryDeserialize(this.TypeIdentifier, ref reader);
-            if (this.data is null)
+            var newData = TinyhandTypeIdentifier.TryDeserialize(this.TypeIdentifier, ref reader);
+            if (newData is null)
             {
                 return false;
             }
 
-            if (this.data is IStructuralObject structuralObject)
+            this.data = newData;
+            if (newData is IStructuralObject structuralObject)
             {
                 structuralObject.SetupStructure(this);
             }
 
-            this.storageControl.UpdateLink(this); // Link the restored data, since only linked objects are stored.
-            return true;
+            result = true;
         }
-        else if (record == JournalRecordType.Delete)
-        {// Delete storage
-            reader.Advance(1);
-            this.DeleteObject(default, false).ConfigureAwait(false).GetAwaiter().GetResult();
-            return true;
-        }
-        else if (record == JournalRecordType.AddCustom)
-        {
-            reader.Advance(1);
-            var storageId = TinyhandSerializer.DeserializeObject<StorageId>(ref reader);
-            if (storageId > this.storageId0)
-            {
-                this.storageMap.StorageControl.AddStorage(this, this.storageMap.Storage, storageId);
+        else
+        {// Key or Locator
+            if (this.data is null &&
+                (this.storageMap.TryGetReplayedPosition(this, out _) || !this.PrepareForJournal()))
+            {// The storage file is not available. It may have been replaced by a later one, so the data is restored by CompleteReplay() if necessary.
+                this.storageMap.SetReplayedPosition(this, position);
+                return true;
             }
 
-            return true;
+            result = this.data is IStructuralObject structuralObject && structuralObject.ProcessJournalRecord(ref reader);
         }
 
-        return false;
+        this.storageMap.SetReplayedPosition(this, position);
+        if (this.unsavedPosition == 0)
+        {
+            this.unsavedPosition = position;
+        }
+
+        this.storageControl.UpdateLink(this); // Link the restored data, since only linked objects are stored.
+        this.storageControl.AddToSaveQueue(this);
+        return result;
+    }
+
+    /// <summary>
+    /// Restores the data from the storage file and the journal if the file was not available during the replay.
+    /// </summary>
+    /// <returns><see langword="true"/> if the changes in the journal are reflected in the data.</returns>
+    internal async Task<bool> CompleteReplay()
+    {
+        using (await this.EnterScopeAsync().ConfigureAwait(false))
+        {
+            if (this.data is not null || this.IsDeleted)
+            {// Already applied
+                return true;
+            }
+
+            // The changes are restored from the journal when the data is loaded.
+            this.unsavedPosition = this.storageId0.JournalPosition;
+            try
+            {
+                await this.PrepareAndLoadInternal<object>().ConfigureAwait(false);
+            }
+            catch (IOException ex)
+            {// The file exists but cannot be read. Try again when the data is requested.
+                this.storageControl.Logger?.GetWriter(LogLevel.Error)?.Write(ex.Message);
+            }
+
+            return this.data is not null;
+        }
     }
 
     void IStructuralObject.WriteLocator(ref TinyhandWriter writer)
@@ -689,7 +1014,8 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
         this.storageControl.SetDataControlState(this, state);
     }
 
-    private async Task PrepareAndLoadInternal<TData>()
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask PrepareAndLoadInternal<TData>()
         where TData : class
     {// Lock:this
         if (this.data is not null)
@@ -697,30 +1023,35 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
             return;
         }
 
+        if (!this.storageId0.IsValid)
+        {// Not stored
+            return;
+        }
+
         var storage = this.storageMap.Storage;
-        ulong fileId = 0;
-        ulong journalPosition = 0;
-        CrystalMemoryOwnerResult result = new(CrystalResult.NotFound);
+        var isLost = false;
+        CrystalMemoryOwnerResult result = default;
         while (this.storageId0.IsValid)
         {
-            fileId = this.storageId0.FileId;
-            result = await storage.GetAsync(ref fileId).ConfigureAwait(false);
-            if (result.IsSuccess &&
-                FarmHash.Hash64(result.Data.Span) == this.storageId0.Hash)
+            result = await storage.GetObjectAsync(this.storageId0.FileId, this.storageId0.Hash).ConfigureAwait(false);
+            if (result.IsSuccess)
             {
                 break;
             }
+            else if (result.Result.IsUnreadable())
+            {// The file may exist, so the storage id must be kept (otherwise the data is lost or replaced with older data).
+                throw new IOException($"Failed to load storage point {this.pointId}: {result.Result}.");
+            }
 
-            result.Return();
-            result = new(CrystalResult.CorruptedData);
-            journalPosition = this.storageId1.JournalPosition;
-            this.storageId0 = this.storageId1;
-            this.storageId1 = this.storageId2;
-            this.storageId2 = default;
+            isLost = true;
+            this.storageControl.RemoveLatestStorage(this);
         }
 
+        var isUnsaved = isLost || this.UnsavedPosition != 0; // The storage file does not reflect the latest changes.
         if (result.IsFailure)
         {
+            this.unsavedPosition = 0;
+            this.LogStorageState(CrystalDataHashed.StorageControl.StorageNotReconstructed, LogLevel.Error, typeof(TData));
             return;
         }
 
@@ -739,30 +1070,36 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
 
             if (data is null)
             {
+                this.LogStorageState(CrystalDataHashed.StorageControl.StorageNotReconstructed, LogLevel.Error, typeof(TData));
                 return;
             }
 
-            if (journalPosition > 0)
+            if (isUnsaved)
             {// Since the storage was lost, attempt to reconstruct it using the existing data and the journal.
                 TData? restoredData = default;
+                var journalPosition = this.storageId0.JournalPosition;
                 if (this.storageMap.Journal is { } journal)
                 {
                     var plane = this.storageMap.CrystalObject is { } crystalObject ? crystalObject.Plane : 0;
-                    restoredData = await journal.RestoreData<TData>(journalPosition, 0ul, data, plane, this.PointId).ConfigureAwait(false) as TData;
+                    restoredData = await journal.RestoreData(journalPosition, 0ul, data, this.TypeIdentifier, plane, this.PointId).ConfigureAwait(false) as TData;
                 }
-
-                var dataType = data.GetType();
-                var storageInfo = $"Type = {dataType.Name}, PointId = {this.pointId}";
 
                 if (restoredData is not null)
                 {// Successfully restored
                     data = restoredData;
-                    this.storageControl.Logger?.GetWriter(LogLevel.Warning)?.Write(CrystalDataHashed.StorageControl.StorageReconstructed, storageInfo);
+                    this.LogStorageState(CrystalDataHashed.StorageControl.StorageReconstructed, LogLevel.Warning, data.GetType());
                 }
                 else
                 {// Could not restore
-                    this.storageControl.Logger?.GetWriter(LogLevel.Error)?.Write(CrystalDataHashed.StorageControl.StorageNotReconstructed, storageInfo);
+                    this.LogStorageState(CrystalDataHashed.StorageControl.StorageNotReconstructed, LogLevel.Error, data.GetType());
                 }
+
+                this.SetDataInternal(data, false, default);
+
+                // The restored data is not stored yet.
+                Interlocked.CompareExchange(ref this.unsavedPosition, journalPosition, 0);
+                this.storageControl.AddToSaveQueue(this);
+                return;
             }
 
             this.SetDataInternal(data, false, result.Data);
@@ -773,29 +1110,33 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
         }
     }
 
-    private void PrepareForJournal()
+    private void LogStorageState(ulong hash, LogLevel logLevel, Type dataType)
+    {
+        if (this.storageControl.Logger?.GetWriter(logLevel) is { } writer)
+        {
+            writer.Write(hash, $"Type = {dataType.Name}, PointId = {this.pointId}");
+        }
+    }
+
+    private bool PrepareForJournal()
     {// Lock:?
         if (this.data is not null)
         {// Already loaded
-            return;
+            return true;
         }
 
         var storage = this.storageMap.Storage;
-        ulong fileId = 0;
         if (this.storageId0.IsValid)
         {
-            fileId = this.storageId0.FileId;
-            var result = storage.GetAsync(ref fileId).ConfigureAwait(false).GetAwaiter().GetResult();
-            if (result.IsSuccess &&
-                FarmHash.Hash64(result.Data.Span) == this.storageId0.Hash)
+            var result = storage.GetObjectAsync(this.storageId0.FileId, this.storageId0.Hash).ConfigureAwait(false).GetAwaiter().GetResult();
+            if (result.IsSuccess)
             {
                 this.data = TinyhandTypeIdentifier.TryDeserialize(this.TypeIdentifier, result.Data.Span);
             }
 
             result.Return();
         }
-
-        if (this.data is null)
+        else
         {
             this.data = TinyhandTypeIdentifier.TryReconstruct(this.TypeIdentifier);
         }
@@ -805,8 +1146,25 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
             structuralObject.SetupStructure(this);
         }
 
-        this.storageControl.UpdateLink(this); // Link the data changed by the journal, since only linked objects are stored.
+        return this.data is not null;
     }
+
+    private bool IsStored()
+    {// Whether the data is identical to the latest storage file.
+        if (this.data is null)
+        {
+            return false;
+        }
+
+        var (_, rentMemory) = TinyhandTypeIdentifier.TrySerializeRentMemory(this.TypeIdentifier, this.data);
+        var hash = FarmHash.Hash64(rentMemory.Span);
+        rentMemory.Return();
+        return hash == this.storageId0.Hash;
+    }
+
+    internal TData? GetData<TData>()
+        where TData : class
+        => this.data as TData;
 
     internal void SetTypeIdentifier<TData>()
         where TData : class
@@ -823,58 +1181,77 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
 #pragma warning restore CS8774 // Member must have a non-null value when exiting.
         }
 
-        BytePool.RentedMemory rentMemory = default;
         this.data = newData!;
+        this.isReleaseSuspended = false;
         if (this.data is IStructuralObject structuralObject)
         {
             structuralObject.SetupStructure(this);
         }
 
-        if (this.IsEnabled)
-        {
-            if (original.IsEmpty)
-            {
-                if (typeof(TData) == typeof(object))
-                {
-                    (_, rentMemory) = TinyhandTypeIdentifier.TrySerializeRentMemory(this.TypeIdentifier, newData!);
-                }
-                else
-                {
-                    rentMemory = TinyhandSerializer.SerializeToRentMemory(newData);
-                }
-
-                original = rentMemory.ReadOnly;
-            }
-
-            this.storageControl.MoveToRecent(this, original.Length);
+        if (!this.IsEnabled)
+        {// The data is stored in the parent.
+            return;
         }
 
-        if (recordJournal &&
-            ((IStructuralObject)this).TryGetJournalWriter(out var root, out var writer, true) == true)
+        BytePool.RentedMemory rentMemory = default;
+        if (original.IsEmpty)
         {
-            if (original.IsEmpty)
+            if (typeof(TData) == typeof(object))
             {
-                if (typeof(TData) == typeof(object))
-                {
-                    (_, rentMemory) = TinyhandTypeIdentifier.TrySerializeRentMemory(this.TypeIdentifier, newData!);
-                }
-                else
-                {
-                    rentMemory = TinyhandSerializer.SerializeToRentMemory(newData);
-                }
-
-                original = rentMemory.ReadOnly;
+                (_, rentMemory) = TinyhandTypeIdentifier.TrySerializeRentMemory(this.TypeIdentifier, newData!);
+            }
+            else
+            {
+                rentMemory = TinyhandSerializer.SerializeToRentMemory(newData);
             }
 
-            writer.Write(JournalRecordType.Value);
-            writer.WriteRaw(original.Span);
-            root.AddJournalAndDispose(ref writer);
+            original = rentMemory.ReadOnly;
+        }
+
+        this.storageControl.MoveToRecent(this, original.Length);
+        if (recordJournal)
+        {
+            this.RecordData(original.Span);
         }
 
         if (rentMemory.IsRented)
         {
             rentMemory.Return();
         }
+    }
+
+    /// <summary>
+    /// Records the data that was set before the object was moved to an enabled map, and adds it to the save queue.
+    /// </summary>
+    internal void RecordInlineData()
+    {// Lock:this
+        if (this.data is not { } inlineData)
+        {
+            return;
+        }
+
+        var (_, rentMemory) = TinyhandTypeIdentifier.TrySerializeRentMemory(this.TypeIdentifier, inlineData);
+        this.storageControl.SetStorageSize(this, rentMemory.Length);
+        this.isInlineDataUnrecorded = !this.RecordData(rentMemory.Span);
+        rentMemory.Return();
+    }
+
+    private bool RecordData(ReadOnlySpan<byte> span)
+    {
+        var recorded = false;
+        if (this.storageMap.Journal is { } journal &&
+            span.Length > 0 &&
+            span.Length + RecordOverhead <= journal.MaxRecordLength && // Large data is not recorded until it is saved.
+            ((IStructuralRoot)this).TryGetJournalWriter(JournalType.Record, out var writer))
+        {
+            writer.Write(JournalRecordType.Value);
+            writer.WriteRaw(span);
+            ((IStructuralRoot)this).AddJournalAndDispose(ref writer);
+            recorded = true;
+        }
+
+        this.storageControl.AddToSaveQueue(this);
+        return recorded;
     }
 
     private async Task DeleteObject(DateTime forceDeleteAfter, bool writeJournal)
@@ -885,16 +1262,15 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
             ObjectProtectionStateHelper.ForceDelete(ref this.protectionState);
             var dataToDelete = this.data;
             this.data = default;
+            this.isReleaseSuspended = false;
 
             if (dataToDelete is null &&
                 this.storageId0.IsValid)
             {// Load the data and delete child objects.
-                var fileId = this.storageId0.FileId;
-                var result = await this.storageMap.Storage.GetAsync(ref fileId).ConfigureAwait(false);
+                var result = await this.storageMap.Storage.GetObjectAsync(this.storageId0.FileId, this.storageId0.Hash).ConfigureAwait(false);
                 try
                 {
-                    if (result.IsSuccess &&
-                        FarmHash.Hash64(result.Data.Span) == this.storageId0.Hash)
+                    if (result.IsSuccess)
                     {
                         dataToDelete = TinyhandTypeIdentifier.TryDeserialize(this.TypeIdentifier, result.Data.Span);
                     }
@@ -911,12 +1287,7 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
                 await structuralObject.DeleteData(forceDeleteAfter, false).ConfigureAwait(false);
             }
 
-            this.storageControl.EraseStorage(this);
-
-            if (writeJournal)
-            {
-                ((IStructuralObject)this).AddJournalRecord(JournalRecordType.Delete);
-            }
+            this.storageControl.EraseStorage(this, writeJournal);
         }
         finally
         {

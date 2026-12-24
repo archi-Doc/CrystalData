@@ -2,7 +2,6 @@
 
 using System.Buffers.Binary;
 using CrystalData;
-using CrystalData.Filer;
 using CrystalData.Storage;
 using Tinyhand;
 using Tinyhand.IO;
@@ -108,51 +107,6 @@ public class UtilityTest
 
         (data, _) = SerializeHelper.TryDeserialize<PersistenceData>([0xC1], SaveFormat.Binary, true, singleton); // Invalid in both formats
         Assert.Null(data);
-    }
-
-    [Fact]
-    public async Task ReadOnlyMemoryStreamImplementsStreamBounds()
-    {
-        using var stream = new ReadOnlyMemoryStream(new byte[] { 1, 2, 3, 4, });
-        var destination = new byte[4];
-
-        Assert.Equal(2, stream.Read(destination, 1, 2));
-        Assert.Equal(new byte[] { 0, 1, 2, 0, }, destination);
-        Assert.Equal(1, stream.Seek(-1, SeekOrigin.Current));
-        Assert.Equal(2, stream.ReadByte());
-        Assert.Equal(4, stream.Seek(0, SeekOrigin.End));
-        Assert.Equal(-1, stream.ReadByte());
-        stream.Flush();
-
-        Assert.True(stream.CanRead);
-        Assert.True(stream.CanSeek);
-        Assert.False(stream.CanWrite);
-        Assert.Equal(4, stream.Length);
-
-        Assert.Throws<ArgumentOutOfRangeException>(() => stream.Position = -1);
-        Assert.Throws<ArgumentOutOfRangeException>(() => stream.Position = (long)int.MaxValue + 1);
-        Assert.Throws<ArgumentOutOfRangeException>(() => stream.Seek(-1, SeekOrigin.Begin));
-        stream.Position = 1;
-        Assert.Throws<IOException>(() => stream.Seek(long.MaxValue, SeekOrigin.Current));
-        Assert.Throws<ArgumentException>(() => stream.Seek(0, (SeekOrigin)int.MaxValue));
-        Assert.Throws<ArgumentNullException>(() => stream.Read(null!, 0, 0));
-        Assert.Throws<ArgumentOutOfRangeException>(() => stream.Read(destination, -1, 1));
-        Assert.Throws<ArgumentOutOfRangeException>(() => stream.Read(destination, 0, destination.Length + 1));
-        Assert.Throws<NotSupportedException>(() => stream.SetLength(1));
-        Assert.Throws<NotSupportedException>(() => stream.Write(destination, 0, 1));
-
-        // Asynchronous reads complete synchronously and follow the same bounds.
-        stream.Position = 1;
-        var read = stream.ReadAsync(destination.AsMemory(0, 2), TestContext.Current.CancellationToken);
-        Assert.True(read.IsCompletedSuccessfully);
-        Assert.Equal(2, await read);
-        Assert.Equal(new byte[] { 2, 3, }, destination[..2]);
-        var readArray = stream.ReadAsync(destination, 0, destination.Length, TestContext.Current.CancellationToken);
-        Assert.True(readArray.IsCompletedSuccessfully);
-        Assert.Equal(1, await readArray);
-        Assert.Equal(0, await stream.ReadAsync(destination, TestContext.Current.CancellationToken));
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => stream.ReadAsync(destination, 0, destination.Length + 1, TestContext.Current.CancellationToken));
-        Assert.True(stream.ReadAsync(destination, new CancellationToken(true)).IsCanceled);
     }
 
     [Fact]

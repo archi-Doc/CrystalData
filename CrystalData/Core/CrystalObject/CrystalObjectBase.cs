@@ -1,7 +1,5 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using System.Collections.Frozen;
-
 namespace CrystalData;
 
 [ValueLinkObject(Isolation = IsolationLevel.Serializable)]
@@ -46,14 +44,6 @@ internal abstract partial class CrystalObjectBase
                 }
 
                 return result;
-            }
-        }
-
-        public FrozenDictionary<uint, ICrystalInternal> GetPlaneDictionary()
-        {
-            using (this.LockObject.EnterScope())
-            {
-                return this.PlaneChain.ToFrozenDictionary(x => x.Plane, x => (ICrystalInternal)x);
             }
         }
     }

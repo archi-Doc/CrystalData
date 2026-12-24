@@ -1,5 +1,6 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
+using CrystalData.Internal;
 using Tinyhand.IO;
 
 namespace CrystalData;
@@ -59,6 +60,7 @@ public static class JournalExtensions
 
     private static bool RestoreFromMemory(ulong position, ulong upperLimit, ReadOnlyMemory<byte> memory, ref object? data, uint typeIdentifier, uint targetPlane, ulong targetPointId)
     {
+        using var replayScope = ReplayScope.Enter();
         var result = true;
         var reader = new TinyhandReader(memory.Span);
         while (reader.Consumed < memory.Length)

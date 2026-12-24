@@ -5,6 +5,8 @@ using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Arc;
 using CrystalData.Filer;
+using CrystalData.Internal;
+using CrystalData.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Tinyhand.IO;
 
@@ -14,7 +16,11 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
     where TData : class, ITinyhandSerializable<TData>, ITinyhandReconstructable<TData>
 {// Data + Journal/Waypoint + Filer/FileConfiguration + Storage/StorageConfiguration
     private const int MinimumSaveIntervalInSeconds = 5; // 5 seconds
-    private const int MaximumSaveIntervalInSeconds = int.MaxValue / 2; // Keeps SystemTimeInSeconds + interval from overflowing.
+
+    /// <summary>
+    /// Whether the data is the metadata of auxiliary storage, which is saved periodically because its changes are recorded in the journal.
+    /// </summary>
+    private static readonly bool IsMetadata = typeof(TData) == typeof(StorageMap) || typeof(TData) == typeof(SimpleStorageData);
 
     #region FieldAndProperty
 
@@ -76,6 +82,7 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
 
                 // Finally, reconstruct
                 this.ResetWaypoint(true);
+                this.SetupData();
                 return this.data;
             }
         }
@@ -96,13 +103,7 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
 
             using (this.semaphore.EnterScope())
             {
-                if (this.storage != null)
-                {
-                    return this.storage;
-                }
-
-                this.ResolveAndPrepareStorage();
-                return this.storage;
+                return this.storage ?? this.ResolveAndPrepareStorage();
             }
         }
     }
@@ -227,8 +228,7 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
                 await this.initialSaveTask.ConfigureAwait(false);
             }
 
-            this.ResolveAndPrepareFiler();
-            var deleteResult = await this.crystalFiler.DeleteAll().ConfigureAwait(false);
+            var deleteResult = await this.crystalFiler!.DeleteAll().ConfigureAwait(false);
             if (deleteResult.IsFailure())
             {
                 return deleteResult;
@@ -237,8 +237,7 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
             // Delete storage
             if (this.CrystalConfiguration.StorageConfiguration != EmptyStorageConfiguration.Default)
             {// StorageMap uses Storage internally, and this prevents infinite recursive calls caused by it.
-                this.ResolveAndPrepareStorage();
-                deleteResult = await this.storage.DeleteStorageAsync().ConfigureAwait(false);
+                deleteResult = await this.storage!.DeleteStorageAsync().ConfigureAwait(false);
                 if (deleteResult.IsFailure())
                 {
                     return deleteResult;
@@ -331,7 +330,7 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
             return CrystalResult.NotPrepared;
         }
 
-        var semaphore = obj as IRepeatableReadSemaphore;
+        var semaphore = storeMode == StoreMode.StoreOnly ? null : obj as IRepeatableReadSemaphore;
         if (semaphore is not null)
         {
             if (storeMode == StoreMode.TryRelease)
@@ -339,12 +338,14 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
                 semaphore.LockAndTryRelease(out var state);
                 if (state == GoshujinState.Valid)
                 {// Cannot unload because a WriterClass is still present.
+                    this.SetTimeForDataSaving(this.CrystalControl.DefaultSaveDelaySeconds);
                     return CrystalResult.DataIsLocked;
                 }
                 else if (state == GoshujinState.Releasing)
                 {// Unload (Success)
                     if (semaphore.AcquisitionCount > 0)
                     {
+                        this.SetTimeForDataSaving(this.CrystalControl.DefaultSaveDelaySeconds);
                         return CrystalResult.DataIsLocked;
                     }
                 }
@@ -359,108 +360,122 @@ internal sealed class CrystalObject<TData> : CrystalObjectBase, ICrystal<TData>,
             }
         }
 
-        // Starting position
-        var startingPosition = this.CrystalControl.GetJournalPosition();
-
-        // Serialize
-        BytePool.RentedMemory rentMemory;
-        var lockObject = (obj as StorageMap)?.StorageObjectsLock; // The objects of a storage map are added and removed under the StorageControl lock.
-        lockObject?.Enter();
+        var result = CrystalResult.NotStarted;
         try
         {
-            if (this.CrystalConfiguration.SaveFormat == SaveFormat.Utf8)
-            {// utf8
-                rentMemory = TinyhandSerializer.SerializeObjectToUtf8RentMemory(obj);
-            }
-            else
-            {// binary
-                rentMemory = TinyhandSerializer.SerializeObjectToRentMemory(obj);
-            }
-        }
-        catch
-        {
-            return CrystalResult.SerializationFailed;
+            result = await StoreAndUpdateWaypoint().ConfigureAwait(false);
+            return result;
         }
         finally
         {
-            lockObject?.Exit();
+            if (result.IsFailure())
+            {// The changes are not saved yet, so do not wait until the end of the save interval.
+                this.SetTimeForDataSaving(this.CrystalControl.DefaultSaveDelaySeconds);
+            }
+
+            if (semaphore is not null && result.IsFailure() && result != CrystalResult.DataIsLocked)
+            {// The data stays in memory, so that it can be modified and stored again (the state is Releasing, or Obsolete if the write failed after the children were stored).
+                using (semaphore.LockObject.EnterScope())
+                {
+                    semaphore.State = GoshujinState.Valid;
+                }
+            }
         }
 
-        using var rentMemoryScope = rentMemory;
-
-        if (obj is IStructuralObject structuralObject)
-        {// Since data may be released by StoreData(), this should be invoked only after serialization.
-            if (await structuralObject.StoreData(storeMode).ConfigureAwait(false) == false)
+        async Task<CrystalResult> StoreAndUpdateWaypoint()
+        {
+            // Serialize
+            var storageMap = obj as StorageMap;
+            var newWaypoint = currentWaypoint;
+            BytePool.RentedMemory rentMemory;
+            ulong startingPosition;
+            bool isIdentical;
+            while (true)
             {
-                return CrystalResult.DataIsLocked;
+                if (!this.TrySerialize(obj, out rentMemory, out startingPosition))
+                {
+                    return CrystalResult.SerializationFailed;
+                }
+
+                // Get hash
+                var hash = FarmHash.Hash64(rentMemory.Span);
+                isIdentical = !this.requiresSave && initialSaveSucceeded && hash == currentWaypoint.Hash;
+                if (isIdentical || this.CrystalControl.TryUpdateWaypoint(this, ref newWaypoint, startingPosition, hash))
+                {
+                    break;
+                }
+
+                rentMemory.Return(); // The journal has advanced since the data was serialized.
             }
-        }
 
-        /*if (this.storage is { } storage && storage is not EmptyStorage)
-        {// Because multiple Crystals may share a single Storage, saving the Storage is handled separately.
-            await storage.SaveStorage(this).ConfigureAwait(false);
-        }*/
+            using var rentMemoryScope = rentMemory;
 
-        // Get hash
-        var hash = FarmHash.Hash64(rentMemory.Span);
-        if (!this.requiresSave && initialSaveSucceeded && hash == currentWaypoint.Hash)
-        {// Identical data
-            goto Exit;
-        }
-
-        var waypoint = this.waypoint;
-        if (!waypoint.Equals(currentWaypoint))
-        {// Waypoint changed
-            Debug.Assert(false, "Waypoint changed during Store.");
-            goto Exit;
-        }
-
-        this.CrystalControl.UpdateWaypoint(this, ref currentWaypoint, hash);
-
-        // this.CrystalControl.UnitLogger.GetLogger<TData>().GetWriter(LogLevel.Debug)?.Write("Saved");
-        var result = await filer.Save(rentMemory.ReadOnly, currentWaypoint).ConfigureAwait(false);
-        if (result != CrystalResult.Success)
-        {// Write error
-            return result;
-        }
-
-        this.CrystalControl.CrystalSupplement.ReportStored<TData>(this.CrystalConfiguration.FileConfiguration, currentWaypoint.JournalPosition);
-        this.initialSaveTask = null;
-        this.requiresSave = false;
-        using (this.semaphore.EnterScope())
-        {// Update waypoint and plane position.
-            this.waypoint = currentWaypoint;
-            this.LeadingJournalPosition =
-            this.CrystalControl.CrystalSupplement.SetLeadingJournalPosition(ref currentWaypoint, startingPosition);
-            if (storeMode != StoreMode.StoreOnly)
-            {// Unload
-                this.data = null;
-                this.State = CrystalState.Initial;
+            if (obj is IStructuralObject structuralObject)
+            {// Since data may be released by StoreData(), this should be invoked only after serialization.
+                if (await structuralObject.StoreData(storeMode).ConfigureAwait(false) == false)
+                {
+                    return CrystalResult.DataIsLocked;
+                }
             }
-        }
 
-        // this.SetTimeForDataSaving(this.CrystalConfiguration.SaveInterval);
-        this.LastSavedTime = DateTime.UtcNow;
+            /*if (this.storage is { } storage && storage is not EmptyStorage)
+            {// Because multiple Crystals may share a single Storage, saving the Storage is handled separately.
+                await storage.SaveStorage(this).ConfigureAwait(false);
+            }*/
 
-        await filer.LimitNumberOfFiles().ConfigureAwait(false);
-        return CrystalResult.Success;
+            if (isIdentical)
+            {// Identical data
+                goto Exit;
+            }
+
+            // this.CrystalControl.UnitLogger.GetLogger<TData>().GetWriter(LogLevel.Debug)?.Write("Saved");
+            var saveResult = await filer.Save(rentMemory.ReadOnly, newWaypoint).ConfigureAwait(false);
+            if (saveResult != CrystalResult.Success)
+            {// Write error
+                return saveResult;
+            }
+
+            this.CrystalControl.CrystalSupplement.ReportStored<TData>(this.CrystalConfiguration.FileConfiguration, newWaypoint.JournalPosition);
+            this.initialSaveTask = null;
+            this.requiresSave = false;
+            using (this.semaphore.EnterScope())
+            {// Update waypoint and plane position.
+                this.waypoint = newWaypoint;
+                this.LeadingJournalPosition =
+                this.CrystalControl.CrystalSupplement.SetLeadingJournalPosition(ref newWaypoint, startingPosition);
+                if (storeMode != StoreMode.StoreOnly)
+                {// Unload
+                    this.data = null;
+                    this.State = CrystalState.Initial;
+                }
+            }
+
+            // this.SetTimeForDataSaving(this.CrystalConfiguration.SaveInterval);
+            this.LastSavedTime = DateTime.UtcNow;
+            storageMap?.Storage.EndStoringMap();
+
+            await filer.DeleteAfter(newWaypoint).ConfigureAwait(false); // Snapshots that could not be read must not be loaded instead of the latest one.
+            await filer.LimitNumberOfFiles().ConfigureAwait(false);
+            return CrystalResult.Success;
 
 Exit:
-        this.CrystalControl.CrystalSupplement.ReportStored<TData>(this.CrystalConfiguration.FileConfiguration, currentWaypoint.JournalPosition);
-        using (this.semaphore.EnterScope())
-        {
-            this.LeadingJournalPosition = this.CrystalControl.CrystalSupplement.SetLeadingJournalPosition(ref currentWaypoint, startingPosition);
-            if (storeMode != StoreMode.StoreOnly)
-            {// Unload
-                this.data = null;
-                this.State = CrystalState.Initial;
+            this.CrystalControl.CrystalSupplement.ReportStored<TData>(this.CrystalConfiguration.FileConfiguration, currentWaypoint.JournalPosition);
+            using (this.semaphore.EnterScope())
+            {
+                this.LeadingJournalPosition = this.CrystalControl.CrystalSupplement.SetLeadingJournalPosition(ref currentWaypoint, startingPosition);
+                if (storeMode != StoreMode.StoreOnly)
+                {// Unload
+                    this.data = null;
+                    this.State = CrystalState.Initial;
+                }
             }
+
+            // this.SetTimeForDataSaving(this.CrystalConfiguration.SaveInterval);
+            this.LastSavedTime = DateTime.UtcNow;
+            storageMap?.Storage.EndStoringMap();
+
+            return CrystalResult.Success;
         }
-
-        // this.SetTimeForDataSaving(this.CrystalConfiguration.SaveInterval);
-        this.LastSavedTime = DateTime.UtcNow;
-
-        return CrystalResult.Success;
     }
 
     async Task<bool> IPersistable.TestJournal()
@@ -515,8 +530,8 @@ Exit:
 
                     if (currentObject is StorageMap storageMap)
                     {// For StorageMap, initialization is performed (to obtain storage.NumberOfHistoryFiles).
-                        this.ResolveAndPrepareStorage(); // Not this.Storage: it would re-enter the non-reentrant semaphore.
-                        storageMap.Enable(new StorageControl(), default!, this.storage); // A private StorageControl: the objects replayed by the test must not be stored or released with the live objects.
+                        var storage = this.storage ?? this.ResolveAndPrepareStorage(); // Not this.Storage: it would re-enter the non-reentrant semaphore.
+                        storageMap.Enable(new StorageControl(), default!, storage); // A private StorageControl: the objects replayed by the test must not be stored or released with the live objects.
                     }
 
                     if (currentObject is IStructuralObject structuralObject)
@@ -527,6 +542,7 @@ Exit:
                     if (previousObject is not null)
                     {// Compare the previous data
                         bool compare;
+                        using var replayScope = ReplayScope.Enter(); // The restored objects belong to this crystal, but must not change its storage.
 
                         if (currentObject is IEquatableObject equatableObject)
                         {// Compare using IEquatableObject
@@ -606,7 +622,7 @@ Exit:
                 previousObject is StorageMap map)
             {// Test storage objects
                 map.CrystalObject = this;
-                if (!await map.TestJournal(journal).ConfigureAwait(false))
+                if (!await map.TestJournal(journal, logger).ConfigureAwait(false))
                 {
                     testResult = false;
                 }
@@ -622,8 +638,10 @@ Exit:
 
     bool IStructuralRoot.TryGetJournalWriter(JournalType journalType, out TinyhandWriter writer)
     {
-        if (this.CrystalControl.Journal is { } journal)
-        {
+        if (this.CrystalControl.Journal is { } journal &&
+            this.CrystalConfiguration is { HasHistoryFiles: true, IsVolatile: false, } &&
+            !ReplayScope.IsActive)
+        {// Records are replayed on the snapshot identified by its waypoint, so they are useless without history files. The changes made by a replay are already recorded.
             journal.GetWriter(journalType, out writer);
 
             writer.WriteLocatorRecord();
@@ -632,6 +650,7 @@ Exit:
         }
         else
         {
+            this.SetTimeForDataSaving(this.CrystalControl.DefaultSaveDelaySeconds);
             writer = default;
             return false;
         }
@@ -639,9 +658,15 @@ Exit:
 
     ulong IStructuralRoot.AddJournalAndDispose(ref TinyhandWriter writer)
     {
-        if (this.CrystalControl.Journal is not null)
+        if (this.CrystalControl.Journal is { } journal)
         {
-            return this.CrystalControl.Journal.Add(ref writer);
+            var position = journal.Add(ref writer);
+            if (!IsMetadata)
+            {// Some changes are only recorded (e.g. records of a collection), and do not call AddToSaveQueue(). The lock of the journal is also a memory barrier.
+                this.UpdateTimeForDataSaving(this.CrystalControl.DefaultSaveDelaySeconds);
+            }
+
+            return position;
         }
         else
         {
@@ -659,8 +684,14 @@ Exit:
         this.SetTimeForDataSaving(delaySeconds);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void SetTimeForDataSaving(int secondsUntilSave)
+    {
+        Interlocked.MemoryBarrier(); // The change must be visible to the thread that saves the data before the time is checked.
+        this.UpdateTimeForDataSaving(secondsUntilSave);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void UpdateTimeForDataSaving(int secondsUntilSave)
     {
         var timeForDataSaving = this.CrystalControl.SystemTimeInSeconds + secondsUntilSave;
         if (this.TimeForDataSaving == 0 || timeForDataSaving < this.TimeForDataSaving)
@@ -677,6 +708,7 @@ Exit:
 
     private bool ReadJournal(IStructuralObject journalObject, ReadOnlyMemory<byte> data, uint currentPlane)
     {
+        using var replayScope = ReplayScope.Enter();
         var reader = new TinyhandReader(data.Span);
         var success = true;
 
@@ -770,6 +802,11 @@ Exit:
                 this.storage = null;
                 return result;
             }
+
+            if (!IsMetadata)
+            {// The metadata of the storage must be up-to-date before the data is used.
+                await this.CrystalControl.ReplayLoadedCrystals().ConfigureAwait(false);
+            }
         }
 
         // Data
@@ -821,13 +858,14 @@ Exit:
                 // Otherwise unchanged data is never saved again (identical hash), and only the in-memory copy remains.
                 // Every snapshot ahead of the journal is deleted, since it would be sorted after the new one (and loaded or kept instead of it).
                 var journalPosition = journal.GetCurrentPosition();
+                (loadResult.Data as StorageMap)?.LimitJournalPosition(journalPosition);
                 var waybackResult = await this.SaveWayback(loadResult.Data!, journalPosition, loadResult.Waypoint.Plane).ConfigureAwait(false);
                 if (waybackResult.Result.IsFailure())
                 {
                     return waybackResult.Result;
                 }
 
-                result = await this.crystalFiler.DeleteAfterWithResult(journalPosition).ConfigureAwait(false);
+                result = await this.crystalFiler.DeleteAfter(waybackResult.Waypoint).ConfigureAwait(false);
                 if (result.IsFailure())
                 {
                     return result;
@@ -839,7 +877,6 @@ Exit:
 
         if (loadResult.Data is { } data)
         {// Loaded
-            this.data = data;
             this.waypoint = loadResult.Waypoint;
             this.LeadingJournalPosition = this.CrystalControl.CrystalSupplement.GetLeadingJournalPosition(ref this.waypoint);
             if (this.CrystalConfiguration.HasHistoryFiles)
@@ -853,12 +890,20 @@ Exit:
                 }
                 else
                 {// Invalid waypoint
+                    this.data = data;
                     this.ResetWaypoint(false);
                 }
             }
 
             // this.LogWaypoint("Load");
-            this.SetupData();
+            this.SetupStructure(data);
+            if (!IsMetadata && this.CrystalConfiguration.HasHistoryFiles)
+            {// The metadata of auxiliary storage is added by SimpleStorage.
+                this.CrystalControl.AddReplayTarget(this, data);
+                await this.CrystalControl.ReplayLoadedCrystals().ConfigureAwait(false);
+            }
+
+            this.data = data; // Other threads can access the data from now on.
             this.State = CrystalState.Prepared;
             return CrystalResult.Success;
         }
@@ -885,8 +930,12 @@ Exit:
         var data = await this.crystalFiler!.LoadLatest<TData>(param, configuration.SaveFormat, singletonData).ConfigureAwait(false);
         if (data.Result.IsFailure)
         {
-            if (isPreviouslyStored &&
-                configuration.RequiredForLoading &&
+            if (data.Result.Result.IsUnreadable() && !param.UseQuery)
+            {// The existing data must not be replaced with new data without confirmation.
+                return (data.Result.Result, default, default);
+            }
+
+            if ((data.Result.Result.IsUnreadable() || (isPreviouslyStored && configuration.RequiredForLoading)) &&
                 await param.Query.FailedToLoad(configuration.FileConfiguration, data.Result.Result).ConfigureAwait(false) == AbortOrContinue.Abort)
             {
                 return (data.Result.Result, default, default);
@@ -896,9 +945,13 @@ Exit:
         }
 
         var deserializedData = data.Result.Data;
+        var storageMap = deserializedData as StorageMap;
         if (this.CrystalControl.Journal is { } journal &&
-            data.Waypoint.JournalPosition < storedJournalPosition)
-        {// Data loaded but not up-to-date, attempt to rebuild using the Journal
+            data.Waypoint.IsValid &&
+            data.Waypoint.JournalPosition.CircularCompareTo(storedJournalPosition) < 0 &&
+            (storageMap is null || !this.CrystalControl.RequiresReplay))
+        {// Data loaded but not up-to-date, attempt to rebuild using the Journal (the changes in storage objects are restored only by CrystalControl.ReadJournal()).
+            storageMap?.Storage = this.storage!; // To obtain storage.NumberOfHistoryFiles.
             var journalPosition = journal.GetCurrentPosition();
             if (await journal.RestoreData(data.Waypoint.JournalPosition, journalPosition, data.Result.Data, data.Waypoint.Plane).ConfigureAwait(false) is TData restoredData)
             {
@@ -917,27 +970,16 @@ Exit:
         return (CrystalResult.Success, deserializedData, data.Waypoint);
     }
 
-    [MemberNotNull(nameof(crystalFiler))]
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void ResolveAndPrepareFiler()
+    private IStorage ResolveAndPrepareStorage()
     {
-        if (this.crystalFiler == null)
-        {
-            this.crystalFiler = new(this.CrystalControl);
-            this.crystalFiler.PrepareAndCheck(PrepareParam.NoQuery<TData>(this.CrystalControl), this.CrystalConfiguration).ConfigureAwait(false).GetAwaiter().GetResult();
+        var storageConfiguration = this.CrystalConfiguration.StorageConfiguration;
+        var storage = this.CrystalControl.ResolveStorage(ref storageConfiguration);
+        if (storage.PrepareAndCheck(PrepareParam.NoQuery<TData>(this.CrystalControl), storageConfiguration).ConfigureAwait(false).GetAwaiter().GetResult().IsSuccess())
+        {// Otherwise, the storage is prepared again at the next access or by PrepareAndLoad().
+            this.storage = storage;
         }
-    }
 
-    [MemberNotNull(nameof(storage))]
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void ResolveAndPrepareStorage()
-    {
-        if (this.storage == null)
-        {
-            var storageConfiguration = this.CrystalConfiguration.StorageConfiguration;
-            this.storage = this.CrystalControl.ResolveStorage(ref storageConfiguration);
-            this.storage.PrepareAndCheck(PrepareParam.NoQuery<TData>(this.CrystalControl), storageConfiguration).ConfigureAwait(false).GetAwaiter().GetResult();
-        }
+        return storage;
     }
 
     [MemberNotNull(nameof(data))]
@@ -953,27 +995,27 @@ Exit:
             return;
         }
 
-        BytePool.RentedMemory rentMemory = default;
-        try
+        BytePool.RentedMemory rentMemory;
+        var latestWaypoint = this.crystalFiler?.GetLatestWaypoint() ?? default;
+        this.waypoint = new(latestWaypoint.JournalPosition, 0, 0); // Existing snapshots that could not be loaded must not be sorted after the new one.
+        while (true)
         {
-            if (this.CrystalConfiguration.SaveFormat == SaveFormat.Utf8)
+            if (!this.TrySerialize(this.data, out rentMemory, out var startingPosition))
             {
-                rentMemory = TinyhandSerializer.SerializeObjectToUtf8RentMemory(this.data);
+                this.waypoint = default;
+                this.initialSaveTask = Task.FromResult(CrystalResult.SerializationFailed);
+                return;
             }
-            else
+
+            if (this.CrystalControl.TryUpdateWaypoint(this, ref this.waypoint, startingPosition, FarmHash.Hash64(rentMemory.Span)))
             {
-                rentMemory = TinyhandSerializer.SerializeObjectToRentMemory(this.data);
+                break;
             }
-        }
-        catch
-        {
-            this.initialSaveTask = Task.FromResult(CrystalResult.SerializationFailed);
-            return;
+
+            rentMemory.Return(); // The journal has advanced since the data was serialized.
         }
 
-        var hash = FarmHash.Hash64(rentMemory.Span);
-        this.waypoint = default;
-        this.CrystalControl.UpdateWaypoint(this, ref this.waypoint, hash);
+        this.LeadingJournalPosition = this.waypoint.JournalPosition;
 
         // Save immediately to fix the waypoint.
         this.initialSaveTask = SaveAndReturn(this.crystalFiler, rentMemory.ReadOnly, this.waypoint);
@@ -998,19 +1040,7 @@ Exit:
 
     private async Task<(CrystalResult Result, Waypoint Waypoint)> SaveWayback(TData data, ulong journalPosition, uint plane)
     {// this.semaphore.EnterScope()
-        BytePool.RentedMemory rentMemory;
-        try
-        {
-            if (this.CrystalConfiguration.SaveFormat == SaveFormat.Utf8)
-            {
-                rentMemory = TinyhandSerializer.SerializeObjectToUtf8RentMemory(data);
-            }
-            else
-            {
-                rentMemory = TinyhandSerializer.SerializeObjectToRentMemory(data);
-            }
-        }
-        catch
+        if (!this.TrySerialize(data, out var rentMemory, out _))
         {
             return (CrystalResult.SerializationFailed, default);
         }
@@ -1021,19 +1051,51 @@ Exit:
         return (result, waypoint);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void SetupData()
+    private bool TrySerialize(TData data, out BytePool.RentedMemory rentMemory, out ulong startingPosition)
     {
-        if (this.data is IStructuralObject structuralObject)
+        var storageMap = data as StorageMap;
+        var lockObject = storageMap?.StorageObjectsLock; // The objects of a storage map are added and removed under the StorageControl lock.
+        lockObject?.Enter();
+        try
         {
-            structuralObject.SetupStructure(this);
+            // Starting position: later changes may or may not be included in the serialized data, and are recorded after this position.
+            startingPosition = this.CrystalControl.GetJournalPosition();
+            storageMap?.BeginStoring();
+
+            if (this.CrystalConfiguration.SaveFormat == SaveFormat.Utf8)
+            {// utf8
+                rentMemory = TinyhandSerializer.SerializeObjectToUtf8RentMemory(data);
+            }
+            else
+            {// binary
+                rentMemory = TinyhandSerializer.SerializeObjectToRentMemory(data);
+            }
+
+            return true;
+        }
+        catch
+        {
+            rentMemory = default;
+            startingPosition = 0;
+            return false;
+        }
+        finally
+        {
+            lockObject?.Exit();
         }
     }
 
-    private void LogWaypoint(string prefix)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void SetupData()
+        => this.SetupStructure(this.data);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void SetupStructure(TData? data)
     {
-        var logger = this.CrystalControl.LogUnit.RootLogService.GetLogger<TData>();
-        logger.GetWriter(LogLevel.Error)?.Write($"{prefix}, {this.waypoint.ToString()}");
+        if (data is IStructuralObject structuralObject)
+        {
+            structuralObject.SetupStructure(this);
+        }
     }
 
     private void PrepareCrystalConfiguration()
@@ -1103,9 +1165,7 @@ Exit:
         }
 
         this.crystalConfiguration = configuration;
-        this.saveIntervalInSeconds = (int)Math.Clamp(configuration.SaveInterval.TotalSeconds, MinimumSaveIntervalInSeconds, MaximumSaveIntervalInSeconds);
+        this.saveIntervalInSeconds = (int)Math.Clamp(configuration.SaveInterval.TotalSeconds, MinimumSaveIntervalInSeconds, CrystalControl.MaximumDelaySeconds);
         this.SetTimeForDataSaving(this.saveIntervalInSeconds);
     }
-
-    private LogWriter? TryGetLogger(LogLevel logLevel = LogLevel.Information) => this.CrystalControl.LogUnit.RootLogService.GetLogger<TData>().GetWriter(logLevel);
 }

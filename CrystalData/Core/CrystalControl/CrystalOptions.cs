@@ -74,7 +74,7 @@ public partial record class CrystalOptions
     public FileConfiguration? SupplementFile { get; init; }
 
     /// <summary>
-    /// Gets the backup supplement file, or derives it from the default backup directory when unspecified.
+    /// Gets the backup supplement file. No backup is created when unspecified, regardless of <see cref="DefaultBackupDirectory"/>.
     /// </summary>
     public FileConfiguration? BackupSupplementFile { get; init; }
 

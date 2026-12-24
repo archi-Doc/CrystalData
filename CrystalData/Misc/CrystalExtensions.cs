@@ -74,6 +74,14 @@ public static class CrystalExtensions
     public static bool IsFailure(this CrystalResult result)
         => result != CrystalResult.Success;
 
+    /// <summary>
+    /// Determines whether data that may exist could not be read, as opposed to missing or invalid data.
+    /// </summary>
+    /// <param name="result">The result to check.</param>
+    /// <returns><c>true</c> if reading failed for a possibly temporary reason (e.g. a locked file); otherwise, <c>false</c>.</returns>
+    internal static bool IsUnreadable(this CrystalResult result)
+        => result is not (CrystalResult.Success or CrystalResult.NotFound or CrystalResult.CorruptedData or CrystalResult.DeserializationFailed);
+
     internal static ExecutionGroup GetCrystalDataGroup(this ExecutionRoot root)
         => root.IndependentGroup.GetOrAddGroup(GroupIndependence, GroupName);
 }

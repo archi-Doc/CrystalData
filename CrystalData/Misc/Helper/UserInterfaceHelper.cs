@@ -22,12 +22,6 @@ internal static class UserInterfaceHelper
     public static AbortOrContinue ToAbortOrContinue(this YesOrNo yesOrNo)
         => yesOrNo == YesOrNo.Yes ? AbortOrContinue.Continue : AbortOrContinue.Abort;
 
-    public static AbortOrContinue ToAbortOrContinue(this YesOrNoOrYesToAll yesOrNo)
-        => (yesOrNo == YesOrNoOrYesToAll.Yes || yesOrNo == YesOrNoOrYesToAll.YesToAll) ? AbortOrContinue.Continue : AbortOrContinue.Abort;
-
-    public static AbortOrContinue ToAbortOrContinue(this bool? yesOrNo)
-        => yesOrNo == true ? AbortOrContinue.Continue : AbortOrContinue.Abort;
-
     /// <summary>
     /// Removes control characters and leading white-space and trailing white-space.
     /// </summary>

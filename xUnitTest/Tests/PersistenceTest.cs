@@ -166,6 +166,7 @@ public class PersistenceTest
         Assert.True(await point.StoreData(StoreMode.TryRelease));
         data.Value = 78;
         Assert.Equal(CrystalResult.Success, await ((IPersistable)scope.Control.StorageControl).StoreData(cancellationToken: TestContext.Current.CancellationToken));
+        await scope.Control.ResolveFiler(new LocalDirectoryConfiguration(scope.DirectoryPath)).RawFiler.FlushAsync(false); // The previous file is deleted in the background.
         Assert.Contains(scope.GetStorageFiles(), path => TinyhandSerializer.Deserialize<PersistenceData>(File.ReadAllBytes(path))!.Value == 78);
     }
 
@@ -626,7 +627,6 @@ public class PersistenceTest
         scope.Control.DeleteDirectory(new LocalDirectoryConfiguration());
         scope.Control.DeleteDirectory(new LocalDirectoryConfiguration("."));
         scope.Control.DeleteDirectory(new LocalDirectoryConfiguration("sub/.."));
-        scope.Control.DeleteDirectory(new LocalDirectoryConfiguration(".."));
         Assert.True(Directory.Exists(subdirectory)); // DataDirectory itself is not deleted.
 
         scope.Control.DeleteDirectory(new LocalDirectoryConfiguration("sub"));

@@ -109,19 +109,9 @@ NoAccess:
         return CrystalResult.NoAccess;
     }
 
-    async Task IFiler.FlushAsync(bool terminate)
-    {
-        await this.WaitForCompletionAsync().ConfigureAwait(false);
-        if (terminate)
-        {
-            this.Dispose();
-        }
-    }
-
     protected override async Task ProcessJobAsync(FilerWork work, CancellationToken cancellationToken)
     {
-        var worker = (S3Filer)this;
-        if (worker.client == null)
+        if (this.client is not { } client)
         {
             work.Result = CrystalResult.NotPrepared;
             return;
@@ -146,11 +136,11 @@ TryWrite:
                 {
                     using (var ms = new ReadOnlyMemoryStream(work.WriteData.Memory))
                     {
-                        var request = new Amazon.S3.Model.PutObjectRequest() { BucketName = worker.bucket, Key = filePath, InputStream = ms, };
-                        var response = await worker.client.PutObjectAsync(request, worker.CancellationToken).ConfigureAwait(false);
+                        var request = new Amazon.S3.Model.PutObjectRequest() { BucketName = this.bucket, Key = filePath, InputStream = ms, };
+                        var response = await client.PutObjectAsync(request, this.CancellationToken).ConfigureAwait(false);
                         if (response.HttpStatusCode == System.Net.HttpStatusCode.OK)
                         {
-                            worker.logger?.GetWriter(LogLevel.Debug)?.Write($"Written {filePath}, {work.WriteData.Memory.Length}");
+                            this.logger?.GetWriter(LogLevel.Debug)?.Write($"Written {filePath}, {work.WriteData.Memory.Length}");
                             work.Result = CrystalResult.Success;
                             return;
                         }
@@ -166,7 +156,7 @@ TryWrite:
                 }
 
                 // Retry
-                worker.logger?.GetWriter(LogLevel.Warning)?.Write($"Retry {filePath}");
+                this.logger?.GetWriter(LogLevel.Warning)?.Write($"Retry {filePath}");
                 goto TryWrite;
             }
             finally
@@ -185,13 +175,13 @@ TryWrite:
 
             try
             {
-                var request = new Amazon.S3.Model.GetObjectRequest() { BucketName = worker.bucket, Key = filePath, };
+                var request = new Amazon.S3.Model.GetObjectRequest() { BucketName = this.bucket, Key = filePath, };
                 if (work.Length > 0)
                 {
                     request.ByteRange = new(work.Offset, checked(work.Offset + work.Length - 1));
                 }
 
-                using var response = await worker.client.GetObjectAsync(request, worker.CancellationToken).ConfigureAwait(false);
+                using var response = await client.GetObjectAsync(request, this.CancellationToken).ConfigureAwait(false);
                 if (response.HttpStatusCode == System.Net.HttpStatusCode.OK ||
                     response.HttpStatusCode == System.Net.HttpStatusCode.PartialContent)
                 {
@@ -210,7 +200,7 @@ TryWrite:
                         work.Result = CrystalResult.Success;
                         work.ReadData = memoryOwner;
                         memoryOwner = default;
-                        worker.logger?.GetWriter(LogLevel.Debug)?.Write($"Read {filePath}, {work.ReadData.Memory.Length}");
+                        this.logger?.GetWriter(LogLevel.Debug)?.Write($"Read {filePath}, {work.ReadData.Memory.Length}");
                         return;
                     }
                     finally
@@ -235,19 +225,24 @@ TryWrite:
             }
 
             work.Result = CrystalResult.FileOperationError;
-            worker.logger?.GetWriter(LogLevel.Error)?.Write($"Read exception {filePath}");
+            this.logger?.GetWriter(LogLevel.Error)?.Write($"Read exception {filePath}");
         }
         else if (work.Type == FilerWork.WorkType.Delete)
         {// Delete
             try
             {
-                var request = new Amazon.S3.Model.DeleteObjectRequest() { BucketName = worker.bucket, Key = filePath, };
-                var response = await worker.client.DeleteObjectAsync(request, worker.CancellationToken).ConfigureAwait(false);
+                var request = new Amazon.S3.Model.DeleteObjectRequest() { BucketName = this.bucket, Key = filePath, };
+                var response = await client.DeleteObjectAsync(request, this.CancellationToken).ConfigureAwait(false);
                 if (IsSuccessStatusCode(response.HttpStatusCode))
                 {// DeleteObject returns 204 No Content.
                     work.Result = CrystalResult.Success;
                     return;
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                work.Result = CrystalResult.Aborted;
+                return;
             }
             catch
             {
@@ -266,35 +261,46 @@ TryWrite:
                 filePath += StorageHelper.Slash;
             }
 
-            while (true)
+            try
             {
-                var listRequest = new ListObjectsV2Request() { BucketName = worker.bucket, Prefix = filePath, };
-                var listResponse = await worker.client.ListObjectsV2Async(listRequest, worker.CancellationToken).ConfigureAwait(false);
-                if (listResponse.HttpStatusCode != System.Net.HttpStatusCode.OK)
+                while (true)
                 {
-                    work.Result = CrystalResult.FileOperationError;
-                    return;
-                }
+                    var listRequest = new ListObjectsV2Request() { BucketName = this.bucket, Prefix = filePath, };
+                    var listResponse = await client.ListObjectsV2Async(listRequest, this.CancellationToken).ConfigureAwait(false);
+                    if (listResponse.HttpStatusCode != System.Net.HttpStatusCode.OK)
+                    {
+                        work.Result = CrystalResult.FileOperationError;
+                        return;
+                    }
 
-                if (listResponse.S3Objects is not { Count: > 0 } objects)
-                {// No file left (collections are null by default in AWS SDK v4)
-                    work.Result = CrystalResult.Success;
-                    return;
-                }
+                    if (listResponse.S3Objects is not { Count: > 0 } objects)
+                    {// No file left (collections are null by default in AWS SDK v4)
+                        work.Result = CrystalResult.Success;
+                        return;
+                    }
 
-                var deleteRequest = new DeleteObjectsRequest() { BucketName = worker.bucket, };
-                foreach (var x in objects)
-                {
-                    deleteRequest.AddKey(x.Key);
-                }
+                    var deleteRequest = new DeleteObjectsRequest() { BucketName = this.bucket, };
+                    foreach (var x in objects)
+                    {
+                        deleteRequest.AddKey(x.Key);
+                    }
 
-                var deleteResponse = await worker.client.DeleteObjectsAsync(deleteRequest, worker.CancellationToken).ConfigureAwait(false);
-                if (deleteResponse.HttpStatusCode != System.Net.HttpStatusCode.OK ||
-                    deleteResponse.DeleteErrors is { Count: > 0 })
-                {
-                    work.Result = CrystalResult.FileOperationError;
-                    return;
+                    var deleteResponse = await client.DeleteObjectsAsync(deleteRequest, this.CancellationToken).ConfigureAwait(false);
+                    if (deleteResponse.HttpStatusCode != System.Net.HttpStatusCode.OK ||
+                        deleteResponse.DeleteErrors is { Count: > 0 })
+                    {
+                        work.Result = CrystalResult.FileOperationError;
+                        return;
+                    }
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                work.Result = CrystalResult.Aborted;
+            }
+            catch
+            {
+                work.Result = CrystalResult.FileOperationError;
             }
         }
         else if (work.Type == FilerWork.WorkType.List)
@@ -309,9 +315,9 @@ TryWrite:
             {
                 string? continuationToken = null;
 RepeatList:
-                var request = new Amazon.S3.Model.ListObjectsV2Request() { BucketName = worker.bucket, Prefix = filePath, Delimiter = StorageHelper.SlashString, ContinuationToken = continuationToken, };
+                var request = new Amazon.S3.Model.ListObjectsV2Request() { BucketName = this.bucket, Prefix = filePath, Delimiter = StorageHelper.SlashString, ContinuationToken = continuationToken, };
 
-                var response = await worker.client.ListObjectsV2Async(request, worker.CancellationToken).ConfigureAwait(false);
+                var response = await client.ListObjectsV2Async(request, this.CancellationToken).ConfigureAwait(false);
                 if (response.S3Objects is { } objects)
                 {// Collections are null by default in AWS SDK v4.
                     foreach (var x in objects)
@@ -333,15 +339,21 @@ RepeatList:
                     continuationToken = response.NextContinuationToken;
                     goto RepeatList;
                 }
+
+                work.Result = CrystalResult.Success;
+            }
+            catch (OperationCanceledException)
+            {
+                work.Result = CrystalResult.Aborted;
             }
             catch
             {
+                work.Result = CrystalResult.FileOperationError;
+                this.logger?.GetWriter(LogLevel.Error)?.Write($"List exception {filePath}");
             }
 
             work.OutputObject = list;
         }
-
-        return;
     }
 
     bool IFiler.SupportsPartialWrite => false;

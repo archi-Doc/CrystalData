@@ -40,6 +40,10 @@ public partial record SimpleJournalConfiguration : JournalConfiguration
     [MemberNameAsKey]
     public DirectoryConfiguration? BackupDirectoryConfiguration { get; init; }
 
+    /// <summary>
+    /// Gets or sets the requested journal capacity in megabytes.
+    /// </summary>
+    /// <remarks>This value is currently not enforced: journal files are retained until they are deleted by the application.</remarks>
     [MemberNameAsKey]
     public int JournalCapacityInMBs { get; protected set; }
 

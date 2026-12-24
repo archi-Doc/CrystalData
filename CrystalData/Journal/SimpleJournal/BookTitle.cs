@@ -5,10 +5,9 @@ using System.Runtime.CompilerServices;
 
 namespace CrystalData.Journal;
 
-internal readonly struct BookTitle : IEquatable<BookTitle>, IComparable<BookTitle>
+internal readonly struct BookTitle
 {// JournalPosition, Hash, Reserved
     public const int Length = 20; // 8 + 8 + 4
-    public static readonly BookTitle Invalid = default;
     public static readonly int LengthInBase32;
 
     static BookTitle()
@@ -56,14 +55,6 @@ internal readonly struct BookTitle : IEquatable<BookTitle>, IComparable<BookTitl
 
     public bool IsValid => this.JournalPosition != 0;
 
-    public byte[] ToByteArray()
-    {
-        var byteArray = new byte[Length];
-        this.WriteSpan(byteArray.AsSpan());
-
-        return byteArray;
-    }
-
     public string ToBase32()
     {
         Span<byte> span = stackalloc byte[Length];
@@ -71,46 +62,6 @@ internal readonly struct BookTitle : IEquatable<BookTitle>, IComparable<BookTitl
 
         return Base32Sort.Default.FromBytesToString(span);
     }
-
-    public bool Equals(BookTitle other)
-        => this.JournalPosition == other.JournalPosition &&
-        this.Hash == other.Hash &&
-        this.Reserved == other.Reserved;
-
-    public int CompareTo(BookTitle other)
-    {
-        if (this.JournalPosition < other.JournalPosition)
-        {
-            return -1;
-        }
-        else if (this.JournalPosition > other.JournalPosition)
-        {
-            return 1;
-        }
-
-        if (this.Hash < other.Hash)
-        {
-            return -1;
-        }
-        else if (this.Hash > other.Hash)
-        {
-            return 1;
-        }
-
-        if (this.Reserved < other.Reserved)
-        {
-            return -1;
-        }
-        else if (this.Reserved > other.Reserved)
-        {
-            return 1;
-        }
-
-        return 0;
-    }
-
-    public override int GetHashCode()
-        => HashCode.Combine(this.JournalPosition, this.Hash, this.Reserved);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteSpan(Span<byte> span)
