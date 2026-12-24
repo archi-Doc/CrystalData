@@ -12,23 +12,41 @@ using Tinyhand.IO;
 namespace CrystalData;
 
 /// <summary>
-/// Maps structural storage points to their persisted storage objects.
+/// The metadata of a storage: the list of its storage points, and their versions. It is saved in the storage directory.
 /// </summary>
 [TinyhandObject(ExplicitKeysOnly = true)]
 public sealed partial class StorageMap : IStructuralObject, IEquatableObject
 {
+    /// <summary>
+    /// The name of the file in the storage directory.
+    /// </summary>
     public const string FileName = "Map";
 
+    /// <summary>
+    /// The instance that is used if there is no storage.
+    /// </summary>
     public static readonly StorageMap Disabled = new();
 
     #region FiendAndProperty
 
+    /// <summary>
+    /// Gets the control, or <see langword="null"/> if there is no storage.
+    /// </summary>
     public CrystalControl? CrystalControl { get; private set; }
 
+    /// <summary>
+    /// Gets the journal, or <see langword="null"/> if no journal is configured.
+    /// </summary>
     public IJournal? Journal { get; private set; }
 
+    /// <summary>
+    /// Gets the storage.
+    /// </summary>
     public IStorage Storage { get; internal set; }
 
+    /// <summary>
+    /// Gets the object that manages the data in memory.
+    /// </summary>
     public StorageControl StorageControl { get; private set; }
 
     internal CrystalObjectBase? CrystalObject { get; set; }
@@ -47,6 +65,9 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
 
     internal Lock StorageObjectsLock => this.StorageControl.LowestLockObject; // Taken while the map is saved (CrystalObject.StoreData()).
 
+    /// <summary>
+    /// Gets a value indicating whether there is a storage.
+    /// </summary>
     public bool IsEnabled => this.enabledStorageMap;
 
     /// <summary>
@@ -55,12 +76,15 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
     internal ulong UnsavedPosition => this.unsavedPosition;
 
     /// <summary>
-    /// Gets the total bytes tracked by the backing storage, including retained histories.
+    /// Gets the size of the files of the storage in bytes, including older versions.
     /// </summary>
     public long StorageUsage => this.Storage.StorageUsage;
 
     #endregion
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="StorageMap"/> class. It is called when a storage is loaded.
+    /// </summary>
     public StorageMap()
     {
         this.StorageControl = StorageControl.Disabled;
@@ -69,6 +93,10 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
         this.enabledStorageMap = false;
     }
 
+    /// <summary>
+    /// Lists the storage points and their versions as text, for debugging.
+    /// </summary>
+    /// <returns>One line for each storage point.</returns>
     public string Dump()
     {
         var sb = new StringBuilder();

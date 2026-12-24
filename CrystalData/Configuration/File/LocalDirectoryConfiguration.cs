@@ -3,13 +3,14 @@
 namespace CrystalData;
 
 /// <summary>
-/// Represents a local directory path resolved against the configured data directory.
+/// Specifies a local directory.
 /// </summary>
+/// <remarks>A relative path is combined with <see cref="CrystalOptions.DataDirectory"/>.</remarks>
 [TinyhandObject]
 public partial record LocalDirectoryConfiguration : DirectoryConfiguration
 {
     /// <summary>
-    /// Initializes a new instance of the <see cref="LocalDirectoryConfiguration"/> class.
+    /// Initializes a new instance of the <see cref="LocalDirectoryConfiguration"/> class with an empty path, which means <see cref="CrystalOptions.DataDirectory"/>.
     /// </summary>
     public LocalDirectoryConfiguration()
         : base()
@@ -17,34 +18,23 @@ public partial record LocalDirectoryConfiguration : DirectoryConfiguration
     }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="LocalDirectoryConfiguration"/> class with the specified directory path.
+    /// Initializes a new instance of the <see cref="LocalDirectoryConfiguration"/> class.
     /// </summary>
-    /// <param name="directory">The directory path relative to <see cref="CrystalOptions.DataDirectory"/>, or an absolute path.</param>
+    /// <param name="directory">The path of the directory, relative to <see cref="CrystalOptions.DataDirectory"/> or absolute.</param>
     public LocalDirectoryConfiguration(string directory)
         : base(directory)
     {
     }
 
-    /// <summary>
-    /// Combines the current directory path with the specified file name and returns a <see cref="LocalFileConfiguration"/>.
-    /// </summary>
-    /// <param name="file">The file name or relative path to combine.</param>
-    /// <returns>A <see cref="LocalFileConfiguration"/> representing the combined path.</returns>
+    /// <inheritdoc/>
     public override LocalFileConfiguration CombineFile(string file)
         => new LocalFileConfiguration(System.IO.Path.Combine(this.Path, StorageHelper.GetPathWithoutRoot(file)));
 
-    /// <summary>
-    /// Combines the current directory path with another directory configuration and returns a <see cref="LocalDirectoryConfiguration"/>.
-    /// </summary>
-    /// <param name="directory">The directory configuration to combine.</param>
-    /// <returns>A <see cref="LocalDirectoryConfiguration"/> representing the combined path.</returns>
+    /// <inheritdoc/>
     public override LocalDirectoryConfiguration CombineDirectory(DirectoryConfiguration directory)
         => new LocalDirectoryConfiguration(System.IO.Path.Combine(this.Path, StorageHelper.GetPathWithoutRoot(directory.Path)));
 
-    /// <summary>
-    /// Returns a string that represents the current local directory configuration.
-    /// </summary>
-    /// <returns>A string representation of the local directory.</returns>
+    /// <inheritdoc/>
     public override string ToString()
         => $"Local directory: {this.Path}";
 }

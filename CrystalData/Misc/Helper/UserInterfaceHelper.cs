@@ -2,18 +2,50 @@
 
 namespace CrystalData.UserInterface;
 
+/// <summary>
+/// The answer to a question with two choices, see <see cref="ICrystalDataQuery.LoadBackup(string)"/>.
+/// </summary>
 public enum YesOrNo
 {
+    /// <summary>
+    /// There is no answer, for example because the input has ended.
+    /// </summary>
     Invalid,
+
+    /// <summary>
+    /// Yes.
+    /// </summary>
     Yes,
+
+    /// <summary>
+    /// No.
+    /// </summary>
     No,
 }
 
+/// <summary>
+/// The answer to a question that can be asked repeatedly.
+/// </summary>
 public enum YesOrNoOrYesToAll
 {
+    /// <summary>
+    /// There is no answer, for example because the input has ended.
+    /// </summary>
     Invalid,
+
+    /// <summary>
+    /// Yes.
+    /// </summary>
     Yes,
+
+    /// <summary>
+    /// No.
+    /// </summary>
     No,
+
+    /// <summary>
+    /// Yes, also to all following questions.
+    /// </summary>
     YesToAll,
 }
 

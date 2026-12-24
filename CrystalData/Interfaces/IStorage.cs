@@ -3,39 +3,89 @@
 namespace CrystalData;
 
 /// <summary>
-/// Defines auxiliary object storage used by structural data and <see cref="StoragePoint{TData}"/>.
+/// A storage directory: the files of storage points, and their metadata. It is used by <see cref="StoragePoint{TData}"/>; applications usually do not call it.
 /// </summary>
+/// <remarks>
+/// The files are identified by numbers. A number of 0 creates a new file, and returns its number by reference.
+/// Failures are returned as <see cref="CrystalResult"/>, not thrown.
+/// </remarks>
 public interface IStorage : IPersistable
 {
+    /// <summary>
+    /// Gets the number of versions that are kept for each storage point, see <see cref="StorageConfiguration.NumberOfHistoryFiles"/>.
+    /// </summary>
     int NumberOfHistoryFiles { get; }
 
+    /// <summary>
+    /// Gets the metadata of the storage points.
+    /// </summary>
     StorageMap StorageMap { get; }
 
+    /// <summary>
+    /// Gets the size of all files in bytes, including older versions.
+    /// </summary>
     long StorageUsage { get; }
 
+    /// <summary>
+    /// Sets the maximum time to wait for a file operation.
+    /// </summary>
+    /// <param name="timeout">The timeout, or <see cref="Timeout.InfiniteTimeSpan"/> to wait without a limit.</param>
     void SetTimeout(TimeSpan timeout);
 
     /// <summary>
-    /// Prepare the storage.<br/>
-    /// This method may be called multiple times.
+    /// Checks that the directory can be used, and loads the metadata. It is called by CrystalData, and can be called repeatedly.
     /// </summary>
-    /// <param name="param"><see cref="PrepareParam"/>.</param>
-    /// <param name="storageConfiguration"><see cref="StorageConfiguration"/>.</param>
-    /// <returns><see cref="CrystalResult"/>.</returns>
+    /// <param name="param">The context of the preparation.</param>
+    /// <param name="storageConfiguration">The settings of the storage.</param>
+    /// <returns><see cref="CrystalResult.Success"/>, or the reason of the failure.</returns>
     Task<CrystalResult> PrepareAndCheck(PrepareParam param, StorageConfiguration storageConfiguration);
 
+    /// <summary>
+    /// Reads a file.
+    /// </summary>
+    /// <param name="fileId">The number of the file. It is set to 0 if the file does not exist.</param>
+    /// <returns>The result and the data. Call <see cref="CrystalMemoryOwnerResult.Return"/> once after a success.</returns>
     Task<CrystalMemoryOwnerResult> GetAsync(ref ulong fileId);
 
+    /// <summary>
+    /// Starts to write a file, and returns without waiting. Failures are not reported.
+    /// </summary>
+    /// <param name="fileId">The number of the file, or 0 to create a new one. It receives the number of the file.</param>
+    /// <param name="dataToBeShared">The data. Do not change the bytes until the operation has completed.</param>
+    /// <returns><see cref="CrystalResult.Started"/>, which does not mean that the data has been written, or the reason of the failure.</returns>
     CrystalResult PutAndForget(ref ulong fileId, BytePool.RentedReadOnlyMemory dataToBeShared);
 
+    /// <summary>
+    /// Writes a file.
+    /// </summary>
+    /// <param name="fileId">The number of the file, or 0 to create a new one. It receives the number of the file.</param>
+    /// <param name="dataToBeShared">The data. Do not change the bytes until the operation has completed.</param>
+    /// <returns><see cref="CrystalResult.Success"/>, or the reason of the failure.</returns>
     Task<CrystalResult> PutAsync(ref ulong fileId, BytePool.RentedReadOnlyMemory dataToBeShared);
 
+    /// <summary>
+    /// Starts to delete a file, and returns without waiting. Failures are not reported.
+    /// </summary>
+    /// <param name="fileId">The number of the file. It is set to 0.</param>
+    /// <returns><see cref="CrystalResult.Started"/>, which does not mean that the file has been deleted, or the reason of the failure.</returns>
     CrystalResult DeleteAndForget(ref ulong fileId);
 
+    /// <summary>
+    /// Deletes a file.
+    /// </summary>
+    /// <param name="fileId">The number of the file. It is set to 0.</param>
+    /// <returns><see cref="CrystalResult.Success"/>, <see cref="CrystalResult.NotFound"/> if there is no such file, or the reason of the failure.</returns>
     Task<CrystalResult> DeleteAsync(ref ulong fileId);
 
+    /// <summary>
+    /// Deletes the whole storage directory and its backup, including the data of all crystals that use it.
+    /// </summary>
+    /// <returns><see cref="CrystalResult.Success"/>, or the reason of the failure.</returns>
     Task<CrystalResult> DeleteStorageAsync();
 
+    /// <summary>
+    /// Writes the state of the storage to the log, for debugging.
+    /// </summary>
     void Dump()
     {
     }

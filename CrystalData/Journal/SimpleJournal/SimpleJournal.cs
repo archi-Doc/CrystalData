@@ -9,16 +9,34 @@ using Tinyhand.IO;
 namespace CrystalData.Journal;
 
 /// <summary>
-/// Implements an append-only, file-backed journal with optional backup storage.
+/// A journal that consists of files in a directory. Configure it with <see cref="CrystalData.SimpleJournalConfiguration"/>; do not create it directly.
 /// </summary>
+/// <remarks>The files are never deleted automatically.</remarks>
 public partial class SimpleJournal : IJournal
 {
+    /// <summary>
+    /// The file extension of a complete journal file.
+    /// </summary>
     public const string CompleteSuffix = ".complete";
+
+    /// <summary>
+    /// The file extension of a journal file that is merged into a complete file later.
+    /// </summary>
     public const string IncompleteSuffix = ".incomplete";
+
+    /// <summary>
+    /// The size of the memory buffer in bytes, which is the upper limit of <see cref="SimpleJournalConfiguration.MaxRecordLength"/>.
+    /// </summary>
     public const int RecordBufferLength = 1024 * 1024 * 1; // 1MB
     internal const int WaypointRecordLength = 4; // Size(3), JournalType(1)
     private const int MergeThresholdNumber = 100;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SimpleJournal"/> class. It is called by <see cref="CrystalControl"/>.
+    /// </summary>
+    /// <param name="crystalControl">The control.</param>
+    /// <param name="configuration">The settings of the journal.</param>
+    /// <param name="logger">The logger.</param>
     public SimpleJournal(CrystalControl crystalControl, SimpleJournalConfiguration configuration, ILogger<SimpleJournal> logger)
     {
         this.crystalControl = crystalControl;
@@ -30,10 +48,19 @@ public partial class SimpleJournal : IJournal
 
     #region PropertyAndField
 
+    /// <summary>
+    /// Gets the settings of the journal.
+    /// </summary>
     public SimpleJournalConfiguration SimpleJournalConfiguration { get; }
 
+    /// <summary>
+    /// Gets the directory of the journal files.
+    /// </summary>
     public DirectoryConfiguration MainConfiguration { get; private set; }
 
+    /// <summary>
+    /// Gets the directory of the backup, or <see langword="null"/> if there is no backup.
+    /// </summary>
     public DirectoryConfiguration? BackupConfiguration { get; private set; }
 
     Type IPersistable.DataType => typeof(SimpleJournal);
@@ -65,6 +92,7 @@ public partial class SimpleJournal : IJournal
 
     #endregion
 
+    /// <inheritdoc/>
     public async Task<CrystalResult> Prepare(PrepareParam param)
     {
         if (this.prepared)
@@ -259,11 +287,7 @@ public partial class SimpleJournal : IJournal
         }
     }
 
-    /// <summary>
-    /// Reads journal data starting at the specified position, including buffered records.
-    /// </summary>
-    /// <param name="position">The first byte position to read.</param>
-    /// <returns>The next position and caller-owned buffer, or zero and an empty buffer on failure.</returns>
+    /// <inheritdoc/>
     public async Task<(ulong NextPosition, BytePool.RentedMemory Data)> ReadJournalAsync(ulong position)
     {
         using (this.lockRecordBuffer.EnterScope())
@@ -308,12 +332,12 @@ public partial class SimpleJournal : IJournal
     }
 
     /// <summary>
-    /// Copies exactly the journal range [start, end) into the destination.
+    /// Reads the records between two positions.
     /// </summary>
-    /// <param name="start">The inclusive start position.</param>
-    /// <param name="end">The exclusive end position.</param>
-    /// <param name="data">The destination; bytes beyond the requested range are unchanged.</param>
-    /// <returns>Whether the entire range was read and validated.</returns>
+    /// <param name="start">The position of the first byte.</param>
+    /// <param name="end">The position after the last byte.</param>
+    /// <param name="data">The memory that receives the data, with at least <paramref name="end"/> - <paramref name="start"/> bytes.</param>
+    /// <returns><see langword="true"/> if all bytes were read; otherwise, <see langword="false"/>.</returns>
     public async Task<bool> ReadJournalAsync(ulong start, ulong end, Memory<byte> data)
     {// [start, end) = [start, end -1]
         if (end < start || end - start > (ulong)data.Length)

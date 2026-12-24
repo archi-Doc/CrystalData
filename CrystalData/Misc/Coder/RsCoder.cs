@@ -18,13 +18,26 @@ namespace CrystalData;
 #pragma warning disable SA1519 // Braces should not be omitted from multi-line child statement
 
 /// <summary>
-/// Encodes data into systematic Reed-Solomon shards over GF(256).
-/// Any <see cref="DataShardCount"/> shards are sufficient to recover the original data.
+/// Splits data into data shards and parity shards (Reed-Solomon code), so that lost shards can be restored. As many shards as there are parity shards can be lost.
 /// </summary>
 /// <remarks>
-/// The encoded buffer contains all data shards followed by all parity shards.
-/// This type is thread-safe after construction.
+/// It is a utility for your own code. CrystalData does not apply it to files.<br/>
+/// Keep the original length, which is needed for decoding. <b>Damaged shards are not detected</b>: keep a hash of each shard, and mark damaged shards as not available.<br/>
+/// All shards have the same length, and are stored one after another in one buffer: first the data shards, and then the parity shards.
+/// The instance is thread-safe. Keep it for repeated use.
 /// </remarks>
+/// <example>
+/// <code>
+/// var coder = new RsCoder(4, 2); // 4 data shards and 2 parity shards.
+/// byte[] encoded = coder.Encode(data);
+///
+/// var available = new bool[coder.ShardCount];
+/// Array.Fill(available, true);
+/// available[0] = available[3] = false; // Two shards are lost.
+///
+/// byte[] decoded = coder.Decode(encoded, available, data.Length); // The same as data.
+/// </code>
+/// </example>
 public sealed class RsCoder
 {
     /// <summary>
@@ -50,11 +63,9 @@ public sealed class RsCoder
     /// <summary>
     /// Initializes a new instance of the <see cref="RsCoder"/> class.
     /// </summary>
-    /// <param name="dataShardCount">The number of data shards.</param>
-    /// <param name="parityShardCount">The number of parity shards.</param>
-    /// <exception cref="ArgumentOutOfRangeException">
-    /// The shard counts are invalid or their total exceeds 256.
-    /// </exception>
+    /// <param name="dataShardCount">The number of data shards, at least 1.</param>
+    /// <param name="parityShardCount">The number of parity shards, at least 1. As many shards can be lost.</param>
+    /// <exception cref="ArgumentOutOfRangeException">A number is less than 1, or the sum is greater than 256.</exception>
     public RsCoder(int dataShardCount = DefaultDataShardCount, int parityShardCount = DefaultParityShardCount)
     {
         if (dataShardCount is < 1 or > GaloisField.Size)
@@ -81,28 +92,26 @@ public sealed class RsCoder
     }
 
     /// <summary>
-    /// Gets the number of data shards required to reconstruct the original data.
+    /// Gets the number of data shards. At least as many shards, data or parity, must be available to restore the data.
     /// </summary>
     public int DataShardCount { get; }
 
     /// <summary>
-    /// Gets the number of parity shards.
+    /// Gets the number of parity shards, which is the number of shards that can be lost.
     /// </summary>
     public int ParityShardCount { get; }
 
     /// <summary>
-    /// Gets the total number of data and parity shards.
+    /// Gets the number of all shards.
     /// </summary>
     public int ShardCount { get; }
 
     /// <summary>
-    /// Gets the length of each shard for the specified data length.
+    /// Gets the length of each shard.
     /// </summary>
-    /// <param name="dataLength">The original data length in bytes.</param>
-    /// <returns>The length of each shard in bytes.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">
-    /// <paramref name="dataLength"/> is negative.
-    /// </exception>
+    /// <param name="dataLength">The length of the original data in bytes.</param>
+    /// <returns>The length in bytes: <paramref name="dataLength"/> divided by <see cref="DataShardCount"/>, rounded up.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="dataLength"/> is negative.</exception>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int GetShardLength(int dataLength)
     {
@@ -121,24 +130,20 @@ public sealed class RsCoder
     }
 
     /// <summary>
-    /// Gets the encoded buffer length required for the specified data length.
+    /// Gets the length of the buffer for all shards.
     /// </summary>
-    /// <param name="dataLength">The original data length in bytes.</param>
-    /// <returns>The required encoded buffer length in bytes.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">
-    /// <paramref name="dataLength"/> is negative.
-    /// </exception>
-    /// <exception cref="OverflowException">
-    /// The resulting encoded length exceeds <see cref="int.MaxValue"/>.
-    /// </exception>
+    /// <param name="dataLength">The length of the original data in bytes.</param>
+    /// <returns>The length in bytes.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="dataLength"/> is negative.</exception>
+    /// <exception cref="OverflowException">The length is greater than <see cref="int.MaxValue"/>.</exception>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int GetEncodedLength(int dataLength) => checked(this.GetShardLength(dataLength) * this.ShardCount);
 
     /// <summary>
-    /// Encodes the specified data into systematic Reed-Solomon shards.
+    /// Creates the shards of the data.
     /// </summary>
-    /// <param name="source">The source data to encode.</param>
-    /// <returns>A buffer containing all data shards followed by all parity shards.</returns>
+    /// <param name="source">The original data.</param>
+    /// <returns>A new buffer with all shards. Use <see cref="GetShard(ReadOnlySpan{byte}, int, int)"/> to get one of them.</returns>
     public byte[] Encode(ReadOnlySpan<byte> source)
     {
         var encoded = GC.AllocateUninitializedArray<byte>(this.GetEncodedLength(source.Length));
@@ -147,15 +152,11 @@ public sealed class RsCoder
     }
 
     /// <summary>
-    /// Encodes the specified data into systematic Reed-Solomon shards.
+    /// Creates the shards of the data in an existing buffer.
     /// </summary>
-    /// <param name="source">The source data to encode.</param>
-    /// <param name="destination">
-    /// The destination buffer that receives all data shards followed by all parity shards.
-    /// </param>
-    /// <exception cref="ArgumentException">
-    /// <paramref name="destination"/> is too small.
-    /// </exception>
+    /// <param name="source">The original data.</param>
+    /// <param name="destination">The buffer that receives all shards, with at least <see cref="GetEncodedLength(int)"/> bytes.</param>
+    /// <exception cref="ArgumentException"><paramref name="destination"/> is too small.</exception>
     public unsafe void Encode(ReadOnlySpan<byte> source, Span<byte> destination)
     {
         var shardLength = this.GetShardLength(source.Length);
@@ -224,24 +225,15 @@ public sealed class RsCoder
     }
 
     /// <summary>
-    /// Recovers the original data from the available shards.
+    /// Restores the original data.
     /// </summary>
-    /// <param name="shards">The encoded buffer containing all data and parity shard positions.</param>
-    /// <param name="shardAvailable">
-    /// Indicates which shards are available. The first <see cref="DataShardCount"/> entries
-    /// correspond to data shards and the remaining entries correspond to parity shards.
-    /// </param>
-    /// <param name="dataLength">The original data length in bytes.</param>
-    /// <returns>The recovered original data.</returns>
-    /// <exception cref="ArgumentException">
-    /// One of the supplied buffers is too small.
-    /// </exception>
-    /// <exception cref="ArgumentOutOfRangeException">
-    /// <paramref name="dataLength"/> is negative.
-    /// </exception>
-    /// <exception cref="InvalidDataException">
-    /// Fewer than <see cref="DataShardCount"/> shards are available.
-    /// </exception>
+    /// <param name="shards">The buffer with all shards at their original positions. The content of lost shards is ignored.</param>
+    /// <param name="shardAvailable">For each shard, <see langword="true"/> if it is available. The data shards come first, and then the parity shards.</param>
+    /// <param name="dataLength">The length of the original data in bytes.</param>
+    /// <returns>The original data.</returns>
+    /// <exception cref="ArgumentException">One of the buffers is too small.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="dataLength"/> is negative.</exception>
+    /// <exception cref="InvalidDataException">Too many shards are lost.</exception>
     public byte[] Decode(ReadOnlySpan<byte> shards, ReadOnlySpan<bool> shardAvailable, int dataLength)
     {
         if (dataLength < 0)
@@ -255,21 +247,15 @@ public sealed class RsCoder
     }
 
     /// <summary>
-    /// Recovers the original data from the available shards.
+    /// Restores the original data to an existing buffer.
     /// </summary>
-    /// <param name="shards">The encoded buffer containing all data and parity shard positions.</param>
-    /// <param name="shardAvailable">Indicates which shards are available.</param>
-    /// <param name="dataLength">The original data length in bytes.</param>
-    /// <param name="destination">The buffer that receives the recovered data.</param>
-    /// <exception cref="ArgumentException">
-    /// One of the supplied buffers is too small or overlaps an unsupported region.
-    /// </exception>
-    /// <exception cref="ArgumentOutOfRangeException">
-    /// <paramref name="dataLength"/> is negative.
-    /// </exception>
-    /// <exception cref="InvalidDataException">
-    /// Fewer than <see cref="DataShardCount"/> shards are available.
-    /// </exception>
+    /// <param name="shards">The buffer with all shards at their original positions. The content of lost shards is ignored.</param>
+    /// <param name="shardAvailable">For each shard, <see langword="true"/> if it is available. The data shards come first, and then the parity shards.</param>
+    /// <param name="dataLength">The length of the original data in bytes.</param>
+    /// <param name="destination">The buffer that receives the data. It can start at the same address as <paramref name="shards"/>, but must not overlap it in another way.</param>
+    /// <exception cref="ArgumentException">One of the buffers is too small, or the buffers overlap.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="dataLength"/> is negative.</exception>
+    /// <exception cref="InvalidDataException">Too many shards are lost.</exception>
     public void Decode(ReadOnlySpan<byte> shards, ReadOnlySpan<bool> shardAvailable, int dataLength, Span<byte> destination)
     {
         if (!this.TryDecode(shards, shardAvailable, dataLength, destination))
@@ -279,22 +265,15 @@ public sealed class RsCoder
     }
 
     /// <summary>
-    /// Attempts to recover the original data from the available shards.
+    /// Restores the original data to an existing buffer, without an exception if too many shards are lost.
     /// </summary>
-    /// <param name="shards">The encoded buffer containing all data and parity shard positions.</param>
-    /// <param name="shardAvailable">Indicates which shards are available.</param>
-    /// <param name="dataLength">The original data length in bytes.</param>
-    /// <param name="destination">The buffer that receives the recovered data.</param>
-    /// <returns>
-    /// <see langword="true"/> if the data was recovered; otherwise, <see langword="false"/>
-    /// if fewer than <see cref="DataShardCount"/> shards are available.
-    /// </returns>
-    /// <exception cref="ArgumentException">
-    /// One of the supplied buffers is too small or overlaps an unsupported region.
-    /// </exception>
-    /// <exception cref="ArgumentOutOfRangeException">
-    /// <paramref name="dataLength"/> is negative.
-    /// </exception>
+    /// <param name="shards">The buffer with all shards at their original positions. The content of lost shards is ignored.</param>
+    /// <param name="shardAvailable">For each shard, <see langword="true"/> if it is available. The data shards come first, and then the parity shards.</param>
+    /// <param name="dataLength">The length of the original data in bytes.</param>
+    /// <param name="destination">The buffer that receives the data. It can start at the same address as <paramref name="shards"/>, but must not overlap it in another way.</param>
+    /// <returns><see langword="true"/> if the data was restored; <see langword="false"/> if too many shards are lost.</returns>
+    /// <exception cref="ArgumentException">One of the buffers is too small, or the buffers overlap.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="dataLength"/> is negative.</exception>
     public unsafe bool TryDecode(ReadOnlySpan<byte> shards, ReadOnlySpan<bool> shardAvailable, int dataLength, Span<byte> destination)
     {
         if (dataLength < 0)
@@ -477,22 +456,14 @@ public sealed class RsCoder
     }
 
     /// <summary>
-    /// Attempts to recover the original data into the beginning of the encoded buffer.
+    /// Restores the original data at the start of the same buffer, without an exception if too many shards are lost.
     /// </summary>
-    /// <param name="shards">
-    /// The encoded shard buffer. Its beginning is overwritten with the recovered data.
-    /// </param>
-    /// <param name="shardAvailable">Indicates which shards are available.</param>
-    /// <param name="dataLength">The original data length in bytes.</param>
-    /// <returns>
-    /// <see langword="true"/> if the data was recovered; otherwise, <see langword="false"/>.
-    /// </returns>
-    /// <exception cref="ArgumentException">
-    /// <paramref name="shards"/> or <paramref name="shardAvailable"/> is too small.
-    /// </exception>
-    /// <exception cref="ArgumentOutOfRangeException">
-    /// <paramref name="dataLength"/> is negative.
-    /// </exception>
+    /// <param name="shards">The buffer with all shards at their original positions. Its start is overwritten with the original data.</param>
+    /// <param name="shardAvailable">For each shard, <see langword="true"/> if it is available. The data shards come first, and then the parity shards.</param>
+    /// <param name="dataLength">The length of the original data in bytes.</param>
+    /// <returns><see langword="true"/> if the data was restored; <see langword="false"/> if too many shards are lost.</returns>
+    /// <exception cref="ArgumentException">One of the buffers is too small.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="dataLength"/> is negative.</exception>
     public bool TryDecodeInPlace(Span<byte> shards, ReadOnlySpan<bool> shardAvailable, int dataLength)
     {
         if (dataLength < 0)
@@ -509,22 +480,14 @@ public sealed class RsCoder
     }
 
     /// <summary>
-    /// Recovers the original data into the beginning of the encoded buffer.
+    /// Restores the original data at the start of the same buffer.
     /// </summary>
-    /// <param name="shards">
-    /// The encoded shard buffer. Its beginning is overwritten with the recovered data.
-    /// </param>
-    /// <param name="shardAvailable">Indicates which shards are available.</param>
-    /// <param name="dataLength">The original data length in bytes.</param>
-    /// <exception cref="ArgumentException">
-    /// <paramref name="shards"/> or <paramref name="shardAvailable"/> is too small.
-    /// </exception>
-    /// <exception cref="ArgumentOutOfRangeException">
-    /// <paramref name="dataLength"/> is negative.
-    /// </exception>
-    /// <exception cref="InvalidDataException">
-    /// Fewer than <see cref="DataShardCount"/> shards are available.
-    /// </exception>
+    /// <param name="shards">The buffer with all shards at their original positions. Its start is overwritten with the original data.</param>
+    /// <param name="shardAvailable">For each shard, <see langword="true"/> if it is available. The data shards come first, and then the parity shards.</param>
+    /// <param name="dataLength">The length of the original data in bytes.</param>
+    /// <exception cref="ArgumentException">One of the buffers is too small.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="dataLength"/> is negative.</exception>
+    /// <exception cref="InvalidDataException">Too many shards are lost.</exception>
     public void DecodeInPlace(Span<byte> shards, ReadOnlySpan<bool> shardAvailable, int dataLength)
     {
         if (!this.TryDecodeInPlace(shards, shardAvailable, dataLength))
@@ -534,18 +497,14 @@ public sealed class RsCoder
     }
 
     /// <summary>
-    /// Gets a read-only view of the specified shard.
+    /// Gets one shard from the buffer, for example to save it to its own file.
     /// </summary>
-    /// <param name="encoded">The encoded buffer.</param>
-    /// <param name="dataLength">The original data length in bytes.</param>
-    /// <param name="shardIndex">The zero-based shard index.</param>
-    /// <returns>A read-only span representing the specified shard.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">
-    /// <paramref name="dataLength"/> or <paramref name="shardIndex"/> is invalid.
-    /// </exception>
-    /// <exception cref="ArgumentException">
-    /// <paramref name="encoded"/> is too small.
-    /// </exception>
+    /// <param name="encoded">The buffer with all shards.</param>
+    /// <param name="dataLength">The length of the original data in bytes.</param>
+    /// <param name="shardIndex">The index of the shard, from 0 to <see cref="ShardCount"/> - 1.</param>
+    /// <returns>The part of the buffer. It is not copied.</returns>
+    /// <exception cref="ArgumentException"><paramref name="encoded"/> is too small.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="dataLength"/> is negative, or <paramref name="shardIndex"/> is invalid.</exception>
     public ReadOnlySpan<byte> GetShard(ReadOnlySpan<byte> encoded, int dataLength, int shardIndex)
     {
         var shardLength = this.ValidateShardAccess(encoded, dataLength, shardIndex);
@@ -553,18 +512,14 @@ public sealed class RsCoder
     }
 
     /// <summary>
-    /// Gets a writable view of the specified shard.
+    /// Gets one shard from the buffer, for example to load it from its own file.
     /// </summary>
-    /// <param name="encoded">The encoded buffer.</param>
-    /// <param name="dataLength">The original data length in bytes.</param>
-    /// <param name="shardIndex">The zero-based shard index.</param>
-    /// <returns>A writable span representing the specified shard.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">
-    /// <paramref name="dataLength"/> or <paramref name="shardIndex"/> is invalid.
-    /// </exception>
-    /// <exception cref="ArgumentException">
-    /// <paramref name="encoded"/> is too small.
-    /// </exception>
+    /// <param name="encoded">The buffer with all shards.</param>
+    /// <param name="dataLength">The length of the original data in bytes.</param>
+    /// <param name="shardIndex">The index of the shard, from 0 to <see cref="ShardCount"/> - 1.</param>
+    /// <returns>The part of the buffer. It is not copied, and can be changed.</returns>
+    /// <exception cref="ArgumentException"><paramref name="encoded"/> is too small.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="dataLength"/> is negative, or <paramref name="shardIndex"/> is invalid.</exception>
     public Span<byte> GetShard(Span<byte> encoded, int dataLength, int shardIndex)
     {
         var shardLength = this.ValidateShardAccess(encoded, dataLength, shardIndex);
@@ -572,9 +527,9 @@ public sealed class RsCoder
     }
 
     /// <summary>
-    /// Returns a string describing the Reed-Solomon configuration.
+    /// Returns the numbers of data shards and parity shards as text.
     /// </summary>
-    /// <returns>A string containing the data and parity shard counts.</returns>
+    /// <returns>The text for logs and messages.</returns>
     public override string ToString() => $"RsCoder Data: {this.DataShardCount}, Parity: {this.ParityShardCount}";
 
     private int ValidateShardAccess(ReadOnlySpan<byte> encoded, int dataLength, int shardIndex)

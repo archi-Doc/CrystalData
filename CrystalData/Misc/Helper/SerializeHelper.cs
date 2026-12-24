@@ -10,7 +10,7 @@ namespace CrystalData;
 }*/
 
 /// <summary>
-/// Provides safe Tinyhand serialization and deserialization helpers for crystal data.
+/// Contains methods to serialize objects without exceptions. To save data with an application, use <see cref="ICrystal{TData}"/>.
 /// </summary>
 public static class SerializeHelper
 {
@@ -18,6 +18,15 @@ public static class SerializeHelper
 
     // public static TinyhandSerializerOptions SerializerOptions { get; } = TinyhandSerializerOptions.Standard;
 
+    /// <summary>
+    /// Deserializes an object from the binary format or the text format.
+    /// </summary>
+    /// <typeparam name="TData">The type of the object.</typeparam>
+    /// <param name="span">The serialized data.</param>
+    /// <param name="formatHint">The format that is tried first. The other format is tried afterwards.</param>
+    /// <param name="reconstructIfEmpty"><see langword="true"/> to create an object with default values if <paramref name="span"/> is empty.</param>
+    /// <param name="singletonData">An existing object that receives the data, or <see langword="null"/> to create a new one.</param>
+    /// <returns>The object, or <see langword="null"/> if the data cannot be deserialized, and the format of the data.</returns>
     public static (TData? Data, SaveFormat Format) TryDeserialize<TData>(ReadOnlySpan<byte> span, SaveFormat formatHint, bool reconstructIfEmpty, TData? singletonData)
         where TData : ITinyhandSerializable<TData>, ITinyhandReconstructable<TData>
     {
@@ -78,6 +87,12 @@ public static class SerializeHelper
         return (data, format);
     }
 
+    /// <summary>
+    /// Reads an object from a text file (UTF-8).
+    /// </summary>
+    /// <typeparam name="T">The type of the object.</typeparam>
+    /// <param name="path">The path of the file.</param>
+    /// <returns>The object, or the default value if the file cannot be read or deserialized.</returns>
     public static T? TryReadAndDeserialize<T>(string path)
         where T : ITinyhandSerializable<T>
     {
@@ -101,6 +116,13 @@ public static class SerializeHelper
         }
     }
 
+    /// <summary>
+    /// Writes an object to a text file (UTF-8). An existing file is overwritten.
+    /// </summary>
+    /// <typeparam name="T">The type of the object.</typeparam>
+    /// <param name="obj">The object.</param>
+    /// <param name="path">The path of the file. The directory must exist.</param>
+    /// <returns><see langword="true"/> if the file was written; otherwise, <see langword="false"/>.</returns>
     public static async Task<bool> TrySerializeAndWrite<T>(T obj, string path)
         where T : ITinyhandSerializable<T>
     {

@@ -22,38 +22,95 @@ using Tinyhand.IO;
 namespace CrystalData;
 
 /// <summary>
-/// Coordinates crystal registration, loading, persistence, journaling, and storage services.
+/// The main service of CrystalData. It loads, saves, and shuts down all crystals.
 /// </summary>
+/// <remarks>
+/// Get the instance from the DI container, and use it in this order:<br/>
+/// 1. Call <see cref="PrepareAndLoad(bool, bool)"/> once, before any data is accessed, and check the result.<br/>
+/// 2. Use the data. It is saved in the background. <see cref="Store(CancellationToken)"/> saves everything now.<br/>
+/// 3. Stop all changes, and call <see cref="StoreAndRip(CancellationToken)"/> at the end.<br/>
+/// Use one instance for the whole application. Two instances or two processes must not use the same files.
+/// </remarks>
+/// <example>
+/// <code>
+/// var control = services.GetRequiredService&lt;CrystalControl&gt;();
+/// var result = await control.PrepareAndLoad(useQuery: false);
+/// if (result.IsFailure())
+/// {
+///     return; // The data is not available.
+/// }
+///
+/// var data = services.GetRequiredData&lt;AppData&gt;();
+/// data.Count++;
+///
+/// await control.StoreAndRip();
+/// </code>
+/// </example>
 public partial class CrystalControl
 {
+    /// <summary>
+    /// The extension of binary files, which is added to file names without an extension: <c>.th</c>.
+    /// </summary>
     public const string BinaryExtension = ".th";
+
+    /// <summary>
+    /// The extension of text files (UTF-8), which is added to file names without an extension: <c>.tinyhand</c>.
+    /// </summary>
     public const string Utf8Extension = ".tinyhand";
     internal const int MaximumDelaySeconds = int.MaxValue / 2; // Keeps SystemTimeInSeconds + delay from overflowing.
     private const int MaximumRangeLength = 1024 * 1024 * 4; // The journal is read by book if the range is longer than this.
 
     #region FieldAndProperty
 
+    /// <summary>
+    /// Gets the root of the background tasks.
+    /// </summary>
     public ExecutionRoot Root { get; }
 
     /// <summary>
-    /// Gets a value indicating whether persistence services are prepared; check the startup result for crystal-loading failures.
+    /// Gets a value indicating whether the journal and the metadata have been prepared, so that data can be accessed.
     /// </summary>
+    /// <remarks>This does not mean that all crystals have been loaded. Check the result of <see cref="PrepareAndLoad(bool, bool)"/>.</remarks>
     public bool IsPrepared { get; private set; }
 
+    /// <summary>
+    /// Gets the current time of a monotonic clock in seconds, which is used to schedule saves. It is not the time of day.
+    /// </summary>
     public int SystemTimeInSeconds { get; private set; } // System time in seconds
 
+    /// <summary>
+    /// Gets or sets the time from a change to its automatic save in seconds. The initial value is <see cref="CrystalOptions.SaveDelay"/>.
+    /// </summary>
     public int DefaultSaveDelaySeconds { get; set; }// Default save delay seconds
 
+    /// <summary>
+    /// Gets the options of this control. <see cref="CrystalOptions.DataDirectory"/> is always set here.
+    /// </summary>
     public CrystalOptions Options { get; }
 
+    /// <summary>
+    /// Gets the metadata of the crystals, such as whether the previous shutdown was clean.
+    /// </summary>
     public CrystalSupplement CrystalSupplement { get; }
 
+    /// <summary>
+    /// Gets the service that manages the data of storage points in memory, for example its <see cref="StorageControl.MemoryUsage"/>.
+    /// </summary>
     public StorageControl StorageControl { get; }
 
+    /// <summary>
+    /// Gets the journal, or <see langword="null"/> if no journal is configured or <see cref="PrepareAndLoad(bool, bool)"/> has not been called.
+    /// </summary>
     public IJournal? Journal { get; private set; }
 
+    /// <summary>
+    /// Gets the configuration of <see cref="Journal"/>, or <see langword="null"/> if there is no journal.
+    /// </summary>
     public JournalConfiguration? JournalConfiguration { get; private set; }
 
+    /// <summary>
+    /// Gets the access keys for Amazon S3. Add the keys before <see cref="PrepareAndLoad(bool, bool)"/>.
+    /// </summary>
     public IStorageKey StorageKey { get; }
 
     internal ICrystalDataQuery Query { get; }
@@ -96,6 +153,18 @@ public partial class CrystalControl
 
     #endregion
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="CrystalControl"/> class. The DI container calls this constructor; do not call it directly.
+    /// </summary>
+    /// <param name="root">The root of the background tasks.</param>
+    /// <param name="configuration">The registered crystals and the journal.</param>
+    /// <param name="options">The options.</param>
+    /// <param name="storageControl">The service for storage points. It must not be used by another control.</param>
+    /// <param name="query">The query that is used with <c>useQuery: true</c>.</param>
+    /// <param name="serviceProvider">The service provider.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="logUnit">The log service.</param>
+    /// <param name="storageKey">The access keys for Amazon S3.</param>
     public CrystalControl(ExecutionRoot root, CrystalControlConfiguration configuration, CrystalOptions options, StorageControl storageControl, ICrystalDataQuery query, IServiceProvider serviceProvider, ILogger<CrystalControl> logger, LogUnit logUnit, IStorageKey storageKey)
     {
         this.UpdateTime();
@@ -149,18 +218,54 @@ public partial class CrystalControl
         return (new RawFilerToFiler(this, resolved.RawFiler, resolved.FixedConfiguration.Path), resolved.FixedConfiguration);
     }*/
 
+    /// <summary>
+    /// Gets the filer that reads and writes one file, without preparing it.
+    /// </summary>
+    /// <param name="configuration">The file.</param>
+    /// <returns>The filer, and the configuration in which a global path is replaced with the actual path.</returns>
+    /// <remarks>
+    /// Call <see cref="ISingleFiler.PrepareAndCheck(PrepareParam, PathConfiguration)"/> before other methods.
+    /// Applications should use <see cref="ResolveAndPrepareAndCheckSingleFiler{TData}(FileConfiguration)"/>, which does both.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">The type of the configuration is not supported.</exception>
     public (ISingleFiler Filer, FileConfiguration FixedConfiguration) ResolveSingleFiler(FileConfiguration configuration)
     {
         var resolved = this.ResolveFiler(configuration);
         return (new RawFilerToFiler(this, resolved.RawFiler, resolved.FixedConfiguration.Path), resolved.FixedConfiguration);
     }
 
+    /// <summary>
+    /// Gets the filer for a directory, without preparing it.
+    /// </summary>
+    /// <param name="configuration">The directory.</param>
+    /// <returns>The filer, and the configuration in which a global path is replaced with the actual path.</returns>
+    /// <remarks>
+    /// Call <see cref="ISingleFiler.PrepareAndCheck(PrepareParam, PathConfiguration)"/> before other methods.
+    /// Applications should use <see cref="ResolveAndPrepareAndCheckSingleFiler{TData}(DirectoryConfiguration)"/>, which does both.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">The type of the configuration is not supported.</exception>
     public (ISingleFiler Filer, DirectoryConfiguration FixedConfiguration) ResolveSingleFiler(DirectoryConfiguration configuration)
     {
         var resolved = this.ResolveFiler(configuration);
         return (new RawFilerToFiler(this, resolved.RawFiler, resolved.FixedConfiguration.Path), resolved.FixedConfiguration);
     }
 
+    /// <summary>
+    /// Gets a filer that is ready to read and write one file.
+    /// </summary>
+    /// <typeparam name="TData">The type that is named in log messages. It has no other effect.</typeparam>
+    /// <param name="configuration">The file: local, global, or Amazon S3.</param>
+    /// <returns>The filer and the configuration with the actual path, or <see langword="null"/> for both if the directory or the bucket cannot be used.</returns>
+    /// <remarks>The file does not have to exist. The filer can be used until <see cref="StoreAndRip(CancellationToken)"/>.</remarks>
+    /// <example>
+    /// <code>
+    /// var (filer, _) = await control.ResolveAndPrepareAndCheckSingleFiler&lt;MyService&gt;(new LocalFileConfiguration("Data/Note.txt"));
+    /// if (filer is not null)
+    /// {
+    ///     var result = await filer.ReadAsync(0, -1); // The whole file.
+    /// }
+    /// </code>
+    /// </example>
     public async Task<(ISingleFiler? Filer, FileConfiguration? FixedConfiguration)> ResolveAndPrepareAndCheckSingleFiler<TData>(FileConfiguration configuration)
     {
         var resolved = this.ResolveFiler(configuration);
@@ -173,6 +278,12 @@ public partial class CrystalControl
         return (filer, resolved.FixedConfiguration);
     }
 
+    /// <summary>
+    /// Gets a filer for a directory, after checking that the directory can be used.
+    /// </summary>
+    /// <typeparam name="TData">The type that is named in log messages. It has no other effect.</typeparam>
+    /// <param name="configuration">The directory: local, global, or Amazon S3.</param>
+    /// <returns>The filer and the configuration with the actual path, or <see langword="null"/> for both if the directory or the bucket cannot be used.</returns>
     public async Task<(ISingleFiler? Filer, DirectoryConfiguration? FixedConfiguration)> ResolveAndPrepareAndCheckSingleFiler<TData>(DirectoryConfiguration configuration)
     {
         var resolved = this.ResolveFiler(configuration);
@@ -240,6 +351,13 @@ public partial class CrystalControl
         }
     }*/
 
+    /// <summary>
+    /// Gets the filer that accesses the location of a file: one shared filer for all local files, and one for each bucket.
+    /// </summary>
+    /// <param name="configuration">The file.</param>
+    /// <returns>The filer, and the configuration in which a global path is replaced with the actual path.</returns>
+    /// <remarks>Call <see cref="IFiler.PrepareAndCheck(PrepareParam, PathConfiguration)"/> before other methods.</remarks>
+    /// <exception cref="InvalidOperationException">The type of the configuration is not supported.</exception>
     public (IFiler RawFiler, FileConfiguration FixedConfiguration) ResolveFiler(FileConfiguration configuration)
     {
         using (this.lockObject.EnterScope())
@@ -277,6 +395,13 @@ public partial class CrystalControl
         }
     }
 
+    /// <summary>
+    /// Gets the filer that accesses the location of a directory: one shared filer for all local files, and one for each bucket.
+    /// </summary>
+    /// <param name="configuration">The directory.</param>
+    /// <returns>The filer, and the configuration in which a global path is replaced with the actual path.</returns>
+    /// <remarks>Call <see cref="IFiler.PrepareAndCheck(PrepareParam, PathConfiguration)"/> before other methods.</remarks>
+    /// <exception cref="InvalidOperationException">The type of the configuration is not supported.</exception>
     public (IFiler RawFiler, DirectoryConfiguration FixedConfiguration) ResolveFiler(DirectoryConfiguration configuration)
     {
         using (this.lockObject.EnterScope())
@@ -314,6 +439,12 @@ public partial class CrystalControl
         }
     }
 
+    /// <summary>
+    /// Gets the storage of a configuration. Configurations with the same primary directory get the same storage. This method is used by crystals.
+    /// </summary>
+    /// <param name="configuration">The configuration. It is replaced with a configuration that contains the actual directories.</param>
+    /// <returns>The storage, which may not have been prepared.</returns>
+    /// <exception cref="InvalidOperationException">The type of the configuration is not supported.</exception>
     public IStorage ResolveStorage(ref StorageConfiguration configuration)
     {
         using (this.lockObject.EnterScope())
@@ -373,6 +504,10 @@ public partial class CrystalControl
 
     #region Main
 
+    /// <summary>
+    /// Restores the configurations of all crystals that were registered with <see cref="ICrystalConfigurationContext.AddCrystal{TData}(CrystalConfiguration)"/>.
+    /// </summary>
+    /// <remarks>It undoes <see cref="LoadConfigurations(FileConfiguration)"/> and <see cref="ICrystal.Configure(CrystalConfiguration)"/>. As with <see cref="ICrystal.Configure(CrystalConfiguration)"/>, crystals that have been loaded must be prepared again.</remarks>
     public void ResetConfigurations()
     {
         foreach (var x in this.configuration.CrystalConfigurations)
@@ -384,6 +519,12 @@ public partial class CrystalControl
         }
     }
 
+    /// <summary>
+    /// Writes the configurations of the crystals that were registered with <see cref="ICrystalConfigurationContext.AddCrystal{TData}(CrystalConfiguration)"/> to a text file, which can be edited.
+    /// </summary>
+    /// <param name="configuration">The file to write.</param>
+    /// <returns><see cref="CrystalResult.Success"/>, or the reason why the file could not be written.</returns>
+    /// <remarks>The file contains the full name of each data type and its configuration. The options and the journal are not included.</remarks>
     public async Task<CrystalResult> SaveConfigurations(FileConfiguration configuration)
     {
         var data = new Dictionary<string, CrystalConfiguration>();
@@ -410,11 +551,12 @@ public partial class CrystalControl
     }
 
     /// <summary>
-    /// Loads all tracked crystals, including internal storage metadata.
+    /// Loads all crystals that have not been loaded, for example after <c>PrepareAndLoad(loadCrystals: false)</c>.
     /// </summary>
-    /// <param name="useQuery">Whether to consult the recovery query.</param>
-    /// <returns>A task that completes when loading finishes.</returns>
-    /// <exception cref="IOException">A crystal cannot be prepared or loaded.</exception>
+    /// <param name="useQuery"><see langword="true"/> to ask <see cref="ICrystalDataQuery"/> if data cannot be loaded; <see langword="false"/> to never wait for input.</param>
+    /// <returns>A task that completes when all crystals have been loaded.</returns>
+    /// <exception cref="IOException">A crystal cannot be loaded.</exception>
+    /// <exception cref="InvalidOperationException"><see cref="PrepareAndLoad(bool, bool)"/> has not been called.</exception>
     public async Task LoadAllCrystals(bool useQuery = false)
     {
         var result = await this.LoadAllCrystalsCore(useQuery).ConfigureAwait(false);
@@ -424,6 +566,17 @@ public partial class CrystalControl
         }
     }
 
+    /// <summary>
+    /// Applies the configurations in a file that was written by <see cref="SaveConfigurations(FileConfiguration)"/>.
+    /// </summary>
+    /// <param name="configuration">The file to read.</param>
+    /// <returns>
+    /// <see cref="CrystalResult.Success"/>, <see cref="CrystalResult.NotFound"/> if there is no file, <see cref="CrystalResult.DeserializationFailed"/> if the file is not valid, or another reason why it could not be read.
+    /// </returns>
+    /// <remarks>
+    /// Call this method before <see cref="PrepareAndLoad(bool, bool)"/>, so that the data is loaded from the new files.
+    /// Types that are not registered are ignored, and registered types that are not in the file are not changed.
+    /// </remarks>
     public async Task<CrystalResult> LoadConfigurations(FileConfiguration configuration)
     {
         var resolved = this.ResolveSingleFiler(configuration);
@@ -477,11 +630,24 @@ public partial class CrystalControl
     }
 
     /// <summary>
-    /// Prepares persistence services and optionally loads every registered crystal.
+    /// Loads all crystals, and starts the automatic saves. Call it once at the start, before any data is accessed, and <b>check the result</b>.
     /// </summary>
-    /// <param name="useQuery">Whether to consult <see cref="ICrystalDataQuery"/> when recovery requires a decision.</param>
-    /// <param name="loadCrystals">Whether to load crystals after a clean shutdown. Recovery always loads them.</param>
-    /// <returns>The first preparation or crystal-loading failure, or success.</returns>
+    /// <param name="useQuery">
+    /// <see langword="true"/> (default) to ask the registered <see cref="ICrystalDataQuery"/> if data cannot be loaded. The default implementation <b>waits for input on the console</b>.<br/>
+    /// <see langword="false"/> to never wait: new data is created if there is no valid data, and a newer backup is loaded. Use it in services and tests.
+    /// </param>
+    /// <param name="loadCrystals">
+    /// <see langword="false"/> to load each crystal at its first access, or by <see cref="LoadAllCrystals(bool)"/>.
+    /// After an unclean shutdown, all crystals are always loaded.
+    /// </param>
+    /// <returns>
+    /// <see cref="CrystalResult.Success"/>, or the reason of the first failure, such as <see cref="CrystalResult.FileOperationError"/> if a file is locked, or <see cref="CrystalResult.NoAccess"/> if a directory or a bucket cannot be used.
+    /// </returns>
+    /// <remarks>
+    /// If the previous shutdown was not clean, the changes in the journal are applied to the data.
+    /// Data that cannot be read is not replaced: after a failure, correct the cause, and call this method again.
+    /// After a success, further calls have no effect.
+    /// </remarks>
     public async Task<CrystalResult> PrepareAndLoad(bool useQuery = true, bool loadCrystals = true)
     {
         using var prepareScope = await this.prepareLock.EnterScopeAsync().ConfigureAwait(false);
@@ -550,30 +716,42 @@ public partial class CrystalControl
     }
 
     /// <summary>
-    /// Stores all managed crystals and storage asynchronously.
+    /// Saves all crystals, the data of all storage points, the journal, and the metadata. The data stays in memory.
     /// </summary>
-    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
-    /// <returns>A <see cref="Task"/> representing the asynchronous store operation.</returns>
-    /// <exception cref="IOException">A reported persistence failure prevents completion.</exception>
+    /// <param name="cancellationToken">A token to cancel the operation. Data that has already been saved stays saved.</param>
+    /// <returns>A task that completes when everything has been written.</returns>
+    /// <remarks>Data that has not changed is not written. Do not hold a lock or a <see cref="DataScope{TData}"/> of the data while you await this method, because it waits for them.</remarks>
+    /// <exception cref="IOException">Some data could not be saved. The automatic saves try it again.</exception>
+    /// <exception cref="OperationCanceledException">The operation was canceled.</exception>
     public Task Store(CancellationToken cancellationToken = default)
         => this.Store(false, StoreMode.StoreOnly, cancellationToken);
 
     /// <summary>
-    /// Stores all managed crystals and storage, then attempts to release their resources.
+    /// Saves everything, and removes the data from memory. It is loaded again at the next access.
     /// </summary>
-    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
-    /// <returns>A <see cref="Task"/> representing the asynchronous store and release operation.</returns>
-    /// <exception cref="IOException">A reported persistence failure prevents completion.</exception>
+    /// <param name="cancellationToken">A token to cancel the operation. Data that has already been saved stays saved.</param>
+    /// <returns>A task that completes when everything has been written.</returns>
+    /// <remarks>
+    /// Do not use references to the old data afterwards, because their changes are not saved. Get the data again from <see cref="ICrystal{TData}.Data"/>.<br/>
+    /// The method waits for locked storage points, and up to <see cref="CrystalOptions.TimeoutUntilForcedRelease"/> for the writers of <c>RepeatableRead</c> collections. Pinned storage points stay in memory.
+    /// </remarks>
+    /// <exception cref="IOException">Some data could not be saved.</exception>
+    /// <exception cref="OperationCanceledException">The operation was canceled.</exception>
     public Task StoreAndRelease(CancellationToken cancellationToken = default)
         => this.Store(false, StoreMode.TryRelease, cancellationToken);
 
     /// <summary>
-    /// Persists all managed data and terminates the journal and control services.
+    /// Saves everything, marks the shutdown as clean, and stops the services. It must be the last operation on the data.
     /// </summary>
-    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
-    /// <returns>A task representing the terminal shutdown operation.</returns>
-    /// <remarks>Stops new storage-point locks immediately. Stop application mutations first; on failure, fix the storage error and retry shutdown.</remarks>
-    /// <exception cref="IOException">A reported persistence failure prevents clean shutdown.</exception>
+    /// <param name="cancellationToken">A token to cancel the operation. After a cancellation, the shutdown is not clean.</param>
+    /// <returns>A task that completes when the shutdown is finished.</returns>
+    /// <remarks>
+    /// Stop all changes before you call this method. As soon as it starts, storage points in a storage can no longer be locked (<see cref="DataScopeResult.Shutdown"/>), and it waits until the existing scopes are disposed.<br/>
+    /// After a clean shutdown, the next start does not need the journal. If this method is not called, the changes after the last saves are lost, or restored from the journal.<br/>
+    /// Do not use the data, the crystals, or this control afterwards.
+    /// </remarks>
+    /// <exception cref="IOException">Some data could not be saved. Correct the cause, and call this method again.</exception>
+    /// <exception cref="OperationCanceledException">The operation was canceled.</exception>
     public async Task StoreAndRip(CancellationToken cancellationToken = default)
     {
         this.StorageControl.Rip();
@@ -593,11 +771,10 @@ public partial class CrystalControl
     }
 
     /// <summary>
-    /// Deletes all crystals asynchronously.
+    /// Deletes the files, the backups, and the storages of all crystals, see <see cref="ICrystal.Delete"/>. <b>This cannot be undone.</b>
     /// </summary>
-    /// <returns>
-    /// A <see cref="Task"/> that represents the asynchronous delete operation.
-    /// </returns>
+    /// <returns>A task that completes when the files have been deleted.</returns>
+    /// <remarks>Failures are only logged. Journal files, the supplement file, and crystals created with <c>isUnmanaged: true</c> are not deleted.</remarks>
     public async Task DeleteAll()
     {
         var crystals = this.crystals.GetCrystals(false);
@@ -617,6 +794,11 @@ public partial class CrystalControl
         }
     }
 
+    /// <summary>
+    /// Deletes a local directory and everything in it, for example the data of a test. <b>This cannot be undone.</b>
+    /// </summary>
+    /// <param name="directoryConfiguration">The directory: local, or global in a local directory. Other types have no effect.</param>
+    /// <remarks>Errors are ignored. <see cref="CrystalOptions.DataDirectory"/>, the directories that contain it, and root directories are never deleted.</remarks>
     public void DeleteDirectory(DirectoryConfiguration directoryConfiguration)
     {
         if (directoryConfiguration is GlobalDirectoryConfiguration globalDirectoryConfiguration)
@@ -644,12 +826,20 @@ public partial class CrystalControl
     }
 
     /// <summary>
-    /// Creates an independent crystal without registering it for lookup by type.
+    /// Creates a new crystal at each call. Use it to save several files of the same type.
     /// </summary>
-    /// <typeparam name="TData">The Tinyhand-serializable data type.</typeparam>
-    /// <param name="configuration">The optional crystal configuration.</param>
-    /// <param name="isUnmanaged">Whether to exclude the crystal from bulk saves and deletion.</param>
-    /// <returns>A newly created crystal.</returns>
+    /// <typeparam name="TData">The data type: a class with <c>[TinyhandObject]</c>, or a <c>GoshujinClass</c>.</typeparam>
+    /// <param name="configuration">The settings, or <see langword="null"/> to call <see cref="ICrystal.Configure(CrystalConfiguration)"/> later. Use a different file for each crystal.</param>
+    /// <param name="isUnmanaged"><see langword="true"/> to exclude the crystal from <see cref="Store(CancellationToken)"/>, <see cref="StoreAndRelease(CancellationToken)"/>, <see cref="StoreAndRip(CancellationToken)"/>, and <see cref="DeleteAll"/>. The automatic saves still include it.</param>
+    /// <returns>The new crystal. Keep it, because it cannot be found by its type.</returns>
+    /// <remarks>The data is loaded at the first access to <see cref="ICrystal{TData}.Data"/>, which blocks the thread. To avoid this, call <see cref="ICrystal.PrepareAndLoad(bool)"/> first.</remarks>
+    /// <example>
+    /// <code>
+    /// var crystal = control.CreateCrystal&lt;AppData&gt;(new CrystalConfiguration(new LocalFileConfiguration("Data/User1.th")));
+    /// await crystal.PrepareAndLoad(useQuery: false);
+    /// crystal.Data.Count++;
+    /// </code>
+    /// </example>
     public ICrystal<TData> CreateCrystal<TData>(CrystalConfiguration? configuration = null, bool isUnmanaged = false)
         where TData : class, ITinyhandSerializable<TData>, ITinyhandReconstructable<TData>
     {
@@ -669,11 +859,12 @@ public partial class CrystalControl
     }
 
     /// <summary>
-    /// Gets the registered crystal for a type, or atomically creates and registers one.
+    /// Gets the registered crystal of a type, or creates and registers it. Use it to register types at run time.
     /// </summary>
-    /// <typeparam name="TData">The Tinyhand-serializable data type.</typeparam>
-    /// <param name="configuration">The configuration used only when creating a new registration.</param>
-    /// <returns>The single registered crystal for the type.</returns>
+    /// <typeparam name="TData">The data type: a class with <c>[TinyhandObject]</c>, or a <c>GoshujinClass</c>.</typeparam>
+    /// <param name="configuration">The settings of a new crystal. They are ignored if the type is already registered.</param>
+    /// <returns>The only registered crystal of the type.</returns>
+    /// <remarks>The data of a new crystal is loaded at the first access to <see cref="ICrystal{TData}.Data"/>, which blocks the thread. To avoid this, call <see cref="ICrystal.PrepareAndLoad(bool)"/> first.</remarks>
     public ICrystal<TData> GetOrCreateCrystal<TData>(CrystalConfiguration configuration)
         where TData : class, ITinyhandSerializable<TData>, ITinyhandReconstructable<TData>
     {
@@ -703,6 +894,12 @@ public partial class CrystalControl
         }
     }
 
+    /// <summary>
+    /// Gets the registered crystal of a type.
+    /// </summary>
+    /// <typeparam name="TData">The data type.</typeparam>
+    /// <returns>The crystal.</returns>
+    /// <exception cref="InvalidOperationException">The type is not registered.</exception>
     public ICrystal<TData> GetCrystal<TData>()
         where TData : class, ITinyhandSerializable<TData>, ITinyhandReconstructable<TData>
     {
@@ -716,6 +913,10 @@ public partial class CrystalControl
         return crystal;
     }
 
+    /// <summary>
+    /// Merges the journal files immediately. This method is for tests of CrystalData.
+    /// </summary>
+    /// <returns>A task that completes when the files have been merged.</returns>
     public async Task MergeJournalForTest()
     {
         if (this.Journal is SimpleJournal simpleJournal)
@@ -724,6 +925,11 @@ public partial class CrystalControl
         }
     }
 
+    /// <summary>
+    /// Checks the journal: applies it to older history files, and compares the results with the newer files.
+    /// </summary>
+    /// <returns><see langword="true"/> if all results are equal, or there is nothing to compare; otherwise, <see langword="false"/>.</returns>
+    /// <remarks>This method is for tests. It needs a journal and at least two history files. The details are logged.</remarks>
     public async Task<bool> TestAllJournals()
     {
         var crystals = this.crystals.GetCrystals(false);
@@ -748,6 +954,9 @@ public partial class CrystalControl
         return result;
     }
 
+    /// <summary>
+    /// Writes the contents of the storages to the log, for debugging.
+    /// </summary>
     public void Dump()
     {
         var storages = this.GetStorageArray();
@@ -757,6 +966,11 @@ public partial class CrystalControl
         }
     }
 
+    /// <summary>
+    /// Writes the changes in the journal to its files now, instead of at the next interval. It has no effect without a journal.
+    /// </summary>
+    /// <returns>A task that completes when the journal has been written.</returns>
+    /// <remarks>Failures are not reported. Use <see cref="Store(CancellationToken)"/> if the result is important.</remarks>
     public async Task StoreJournal()
     {
         // Save journal

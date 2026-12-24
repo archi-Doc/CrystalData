@@ -11,16 +11,47 @@ namespace CrystalData;
 #pragma warning disable SA1401 // Fields should be private
 
 /// <summary>
-/// Represents an independently loaded and persisted node in a structural data tree.<br/>
-/// Key <c>0</c> is reserved for the point identifier; derived types must use keys starting at <c>1</c>.
+/// Holds data that is saved in its own file, loaded at the first access, and released when too much memory is used.
 /// </summary>
-/// <typeparam name="TData">The stored reference type.</typeparam>
+/// <typeparam name="TData">The data type: a class that Tinyhand can serialize, including <c>byte[]</c>, <see cref="string"/>, and a <c>GoshujinClass</c>.</typeparam>
+/// <remarks>
+/// <b>Declaration</b>: use it as a member of a class with <c>[TinyhandObject(Structural = true)]</c>, and set <see cref="CrystalConfiguration.StorageConfiguration"/> of the crystal.
+/// Without a storage, the data is saved as a part of the crystal.<br/>
+/// <b>Reading</b>: <see cref="TryGet()"/>. <b>Changing</b>: <see cref="TryLock(AcquisitionMode, Func{IStructuralObject, TData}?)"/>.
+/// Do not keep a reference to the data, and do not change it outside a scope: changes of an object that has been released are not saved.<br/>
+/// <b>Saving</b>: changes of structural data are saved automatically. If <typeparamref name="TData"/> is not structural, call <see cref="AddToSaveQueue(int)"/> after a change.<br/>
+/// <b>Deleting</b>: call <see cref="DeleteData(DateTime, bool)"/>. Removing or replacing the storage point does not delete its files.<br/>
+/// <b>Derived classes</b>: use keys from 1, because key 0 is reserved. A derived class always needs a storage; without it, the data is not saved.
+/// </remarks>
+/// <example>
+/// <code>
+/// [TinyhandObject(Structural = true)]
+/// public partial class Document
+/// {
+///     [Key(0)]
+///     public partial StoragePoint&lt;Content&gt; Content { get; set; } = new();
+/// }
+///
+/// using (var scope = await document.Content.TryLock(AcquisitionMode.GetOrCreate))
+/// {
+///     if (scope.IsValid)
+///     {
+///         scope.Data.Text = "Hello";
+///     }
+/// }
+///
+/// var content = await document.Content.TryGet(); // null if there is no data.
+/// </code>
+/// </example>
 [TinyhandObject(ExplicitKeysOnly = true, ReservedKeyCount = 1)]
 public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TData>>, ITinyhandReconstructable<StoragePoint<TData>>, ITinyhandCloneable<StoragePoint<TData>>, IStructuralObject, IDataLocker<TData>
     where TData : class
 {// object:16, ulong:8, StorageObject:8, Structural: 20
     #region FiendAndProperty
 
+    /// <summary>
+    /// The identifier of the data in the storage. Do not change it.
+    /// </summary>
     [Key(0)]
     protected ulong pointId; // Lock:StorageControl
 
@@ -28,35 +59,40 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
 
     private bool isPointIdUnrecorded; // Whether the data was moved to a storage map, but the identifier may not have been recorded in the journal of the parent.
 
+    /// <summary>
+    /// Gets the identifier of the data in the storage, or 0 if no data has been assigned.
+    /// </summary>
     public ulong PointId => this.pointId;
 
     ref byte IDataLocker<TData>.GetProtectionStateRef() => ref this.GetOrCreateStorageObject().protectionState;
 
     /// <summary>
-    /// Gets the <see langword="uint"/> type identifier used by TinyhandSerializer.
+    /// Gets the identifier of <typeparamref name="TData"/>, which is saved with the data.
     /// </summary>
     public uint TypeIdentifier => TinyhandTypeIdentifier.GetTypeIdentifier<TData>();
 
     /// <summary>
-    /// Gets a value indicating whether this <see cref="StorageObject"/> is associated with an enabled <see cref="StorageMap"/>.
+    /// Gets a value indicating whether the data has its own file. It is <see langword="false"/> if the crystal has no storage, or if this object does not belong to a crystal yet.
     /// </summary>
     public bool IsEnabled => this.GetOrCreateStorageObject().IsEnabled;
 
     /// <summary>
-    /// Gets a value indicating whether storage is locked.<br/>
-    /// Existing data may be read, but persistence and exclusive mutation must wait.
+    /// Gets a value indicating whether the data is locked by a scope, or by an operation such as saving.
     /// </summary>
     public bool IsLocked => this.storageObject?.IsLocked == true;
 
+    /// <summary>
+    /// Gets a value indicating whether the data has been deleted. A deleted storage point cannot be used again.
+    /// </summary>
     public bool IsDeleted => this.storageObject?.IsDeleted == true;
 
     /// <summary>
-    /// Gets a value indicating whether the in-memory <c>data</c> is pinned.
+    /// Gets a value indicating whether the data always stays in memory, see <see cref="PinData"/>.
     /// </summary>
     public bool IsPinned => this.storageObject?.IsPinned == true;
 
     /// <summary>
-    /// Gets a value indicating whether this object is not lockable.
+    /// Gets a value indicating whether locking has been disabled with <c>scope.SetControlState(DataControlState.NotLockable)</c>.
     /// </summary>
     public bool IsNotLockable => this.storageObject?.IsNotLockable == true;
 
@@ -72,35 +108,43 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="StoragePoint{TData}"/> class.
+    /// Initializes a new instance of the <see cref="StoragePoint{TData}"/> class without data.
     /// </summary>
     public StoragePoint()
     {
     }
 
     /// <summary>
-    /// Sets the data instance for this storage point.<br/>
-    /// This function is not recommended, as instance replacement may cause data inconsistencies.
+    /// Replaces the data. Prefer <see cref="TryLock(AcquisitionMode, Func{IStructuralObject, TData}?)"/>, because other code can still use the old object.
     /// </summary>
-    /// <param name="data">The data to set.</param>
+    /// <param name="data">The new data.</param>
+    /// <remarks>This method waits until the data is not locked. It has no effect if the storage point has been deleted, or if the data is pinned.</remarks>
     public void Set(TData data)
         => this.GetOrCreateStorageObject().Set(data);
 
     #region IDataLocker
 
     /// <summary>
-    /// Asynchronously gets the data associated with this storage point.
+    /// Gets the data without locking it, and loads it if necessary. It never creates data.
     /// </summary>
-    /// <param name="timeout">The maximum time to wait for the acquisition. If <see cref="TimeSpan.Zero"/>, the method returns immediately.</param>
-    /// <param name="cancellationToken">
-    /// A <see cref="CancellationToken"/> to observe while waiting to acquire the data.
-    /// </param>
-    /// <returns>
-    /// A <see cref="ValueTask{TData}"/> representing the asynchronous operation. The result contains the data if available; otherwise, <c>null</c>.
-    /// </returns>
+    /// <param name="timeout">The maximum time to wait if the data is not in memory. <see cref="TimeSpan.Zero"/> does not wait for a lock.</param>
+    /// <param name="cancellationToken">A token to cancel the wait.</param>
+    /// <returns>The data, or <see langword="null"/> if there is no data, if it has been deleted, or after a timeout or a cancellation.</returns>
+    /// <remarks>
+    /// The result is the live object. While another thread changes it in a scope, you can see a part of the changes. For consistent data, use <see cref="TryLock(AcquisitionMode, Func{IStructuralObject, TData}?)"/> with <see cref="AcquisitionMode.GetOnly"/>.
+    /// </remarks>
+    /// <exception cref="IOException">The file exists but cannot be read.</exception>
     public ValueTask<TData?> TryGet(TimeSpan timeout, CancellationToken cancellationToken)
         => this.GetOrCreateStorageObject().TryGet<TData>(timeout, cancellationToken);
 
+    /// <summary>
+    /// Gets the data without locking it, and loads it if necessary. It never creates data, and waits up to <see cref="ValueLinkSettings.LockTimeout"/> (1 second).
+    /// </summary>
+    /// <returns>The data, or <see langword="null"/> if there is no data, if it has been deleted, or after the timeout.</returns>
+    /// <remarks>
+    /// The result is the live object. While another thread changes it in a scope, you can see a part of the changes. For consistent data, use <see cref="TryLock(AcquisitionMode, Func{IStructuralObject, TData}?)"/> with <see cref="AcquisitionMode.GetOnly"/>.
+    /// </remarks>
+    /// <exception cref="IOException">The file exists but cannot be read.</exception>
     public ValueTask<TData?> TryGet()
         => this.GetOrCreateStorageObject().TryGet<TData>(ValueLinkSettings.LockTimeout, default);
 
@@ -114,28 +158,59 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
         => this.GetOrCreateStorageObject().GetOrCreate<TData>();*/
 
     /// <summary>
-    /// Acquires exclusive access to the data and its storage lifecycle.
+    /// Loads or creates the data, and locks it, so that it can be changed.
     /// </summary>
-    /// <remarks>Check the returned scope's validity and dispose it before awaiting persistence. Use a consistent parent-to-child lock order.</remarks>
-    /// <param name="acquisitionMode">The data acquisition mode specifying get, create, or get-or-create behavior.</param>
-    /// <param name="timeout">The maximum time to wait for the lock. If <see cref="TimeSpan.Zero"/>, the method returns immediately.</param>
-    /// <param name="cancellationToken">
-    /// A <see cref="CancellationToken"/> to observe while waiting to acquire the lock.
+    /// <param name="acquisitionMode">
+    /// <see cref="AcquisitionMode.GetOrCreate"/>, <see cref="AcquisitionMode.GetOnly"/> to fail if there is no data, or <see cref="AcquisitionMode.CreateOnly"/> to fail if there is data.
     /// </param>
-    /// <param name="factory">An optional factory function to create the data instance if it does not exist.</param>
+    /// <param name="timeout">The maximum time to wait for the lock. <see cref="TimeSpan.Zero"/> does not wait.</param>
+    /// <param name="cancellationToken">A token to cancel the wait. The result is <see cref="DataScopeResult.Timeout"/>.</param>
+    /// <param name="factory">Creates the new data from this storage point. By default, the data is created with default values.</param>
     /// <returns>
-    /// A valid data scope when acquisition succeeds; otherwise, a scope describing the failure.
+    /// The scope. <b>Check <see cref="DataScope{TData}.IsValid"/>, and always dispose the scope.</b> <see cref="DataScope{TData}.Result"/> is the reason of a failure:
+    /// <see cref="DataScopeResult.NotFound"/>, <see cref="DataScopeResult.AlreadyExists"/>, <see cref="DataScopeResult.Timeout"/>, <see cref="DataScopeResult.Obsolete"/> (deleted),
+    /// <see cref="DataScopeResult.NotLockable"/>, or <see cref="DataScopeResult.Shutdown"/>.
     /// </returns>
+    /// <remarks>
+    /// The lock is not reentrant. A scope can be held across <see langword="await"/>, but dispose it before you save this storage point or the crystal that contains it.
+    /// Do not copy the scope. If you lock a parent and a child, always lock the parent first.
+    /// </remarks>
+    /// <exception cref="IOException">The file exists but cannot be read.</exception>
     public ValueTask<DataScope<TData>> TryLock(AcquisitionMode acquisitionMode, TimeSpan timeout, CancellationToken cancellationToken = default, Func<IStructuralObject, TData>? factory = default)
         => this.GetOrCreateStorageObject().TryLock<TData>(this, acquisitionMode, timeout, cancellationToken, factory);
 
     /// <summary>
-    /// Acquires a disposable data scope using the default lock timeout.
+    /// Loads or creates the data, and locks it, so that it can be changed. It waits up to <see cref="ValueLinkSettings.LockTimeout"/> (1 second) for the lock.
     /// </summary>
-    /// <param name="acquisitionMode">The get, create, or get-or-create behavior.</param>
-    /// <param name="factory">An optional factory for new data.</param>
-    /// <returns>A valid data scope on success, or a scope describing the failure.</returns>
-    /// <remarks>Dispose the scope before awaiting a save of this point or its containing crystal.</remarks>
+    /// <param name="acquisitionMode">
+    /// <see cref="AcquisitionMode.GetOrCreate"/> (default), <see cref="AcquisitionMode.GetOnly"/> to fail if there is no data, or <see cref="AcquisitionMode.CreateOnly"/> to fail if there is data.
+    /// </param>
+    /// <param name="factory">Creates the new data from this storage point. By default, the data is created with default values.</param>
+    /// <returns>
+    /// The scope. <b>Check <see cref="DataScope{TData}.IsValid"/>, and always dispose the scope.</b> <see cref="DataScope{TData}.Result"/> is the reason of a failure:
+    /// <see cref="DataScopeResult.NotFound"/>, <see cref="DataScopeResult.AlreadyExists"/>, <see cref="DataScopeResult.Timeout"/>, <see cref="DataScopeResult.Obsolete"/> (deleted),
+    /// <see cref="DataScopeResult.NotLockable"/>, or <see cref="DataScopeResult.Shutdown"/>.
+    /// </returns>
+    /// <remarks>
+    /// The lock is not reentrant. A scope can be held across <see langword="await"/>, but dispose it before you save this storage point or the crystal that contains it.
+    /// Do not copy the scope. If you lock a parent and a child, always lock the parent first.
+    /// </remarks>
+    /// <exception cref="IOException">The file exists but cannot be read.</exception>
+    /// <example>
+    /// <code>
+    /// using (var scope = await point.TryLock())
+    /// {
+    ///     if (scope.IsValid)
+    ///     {
+    ///         scope.Data.Text = "Hello";
+    ///     }
+    ///     else
+    ///     {
+    ///         Console.WriteLine($"Not locked: {scope.Result}");
+    ///     }
+    /// }
+    /// </code>
+    /// </example>
     public ValueTask<DataScope<TData>> TryLock(AcquisitionMode acquisitionMode = AcquisitionMode.GetOrCreate, Func<IStructuralObject, TData>? factory = default)
         => this.GetOrCreateStorageObject().TryLock<TData>(this, acquisitionMode, ValueLinkSettings.LockTimeout, default, factory);
 
@@ -143,34 +218,34 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
         => this.GetOrCreateStorageObject().TryLock<TData>(this, acquisitionMode, timeout, cancellationToken, factory);
 
     /// <summary>
-    /// Releases the lock previously acquired by <see cref="TryLock(AcquisitionMode, Func{IStructuralObject, TData}?)"/>.<br/>
-    /// To prevent deadlocks, always maintain a consistent lock order and never forget to unlock.
+    /// Releases the lock. The scope calls it when it is disposed: dispose the scope instead of calling this method.
     /// </summary>
     public void Unlock() => this.GetOrCreateStorageObject().Unlock();
 
     /// <summary>
-    /// Pins the data associated with this storage point in memory.<br/>
-    /// This prevents eviction but does not grant exclusive mutation access.
+    /// Loads or creates the data, and keeps it in memory. It does not lock the data.
     /// </summary>
-    /// <returns>
-    /// A <see cref="ValueTask{TData}"/> representing the asynchronous operation.<br/>
-    /// The result contains the pinned data.
-    /// </returns>
-    /// <exception cref="InvalidOperationException">This point has been deleted.</exception>
+    /// <returns>The data. It is not released until it is unpinned.</returns>
+    /// <remarks>Pinned data does not count for <see cref="CrystalOptions.MemoryUsageLimit"/>. To unpin it, lock it and call <c>scope.SetControlState(DataControlState.None)</c>.</remarks>
+    /// <exception cref="InvalidOperationException">The storage point has been deleted.</exception>
+    /// <exception cref="IOException">The file exists but cannot be read.</exception>
     public ValueTask<TData> PinData()
         => this.GetOrCreateStorageObject().PinData<TData>();
 
     /// <summary>
-    /// Adds this storage point to the save queue using the control's shared save delay.
+    /// Saves the data after <see cref="CrystalOptions.SaveDelay"/>. Call it after changes that are not detected, for example of a <c>byte[]</c>.
     /// </summary>
-    /// <param name="delaySeconds">
-    /// Reserved for interface compatibility; storage points use the control's shared delay.
-    /// </param>
+    /// <param name="delaySeconds">Not used.</param>
     public void AddToSaveQueue(int delaySeconds = 0)
         => ((IStructuralRoot)this.GetOrCreateStorageObject()).AddToSaveQueue(delaySeconds);
 
     #endregion
 
+    /// <summary>
+    /// Determines whether the data of two storage points is equal, using <see cref="object.Equals(object)"/>. The data is loaded synchronously if necessary.
+    /// </summary>
+    /// <param name="other">The other storage point.</param>
+    /// <returns><see langword="true"/> if the data is equal, or if both have no data; otherwise, <see langword="false"/>.</returns>
     public bool DataEquals(StoragePoint<TData> other)
     {
         var data = this.GetDataSynchronously();
@@ -185,6 +260,11 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
         }
     }
 
+    /// <summary>
+    /// Determines whether the data is equal to an object, using <see cref="object.Equals(object)"/>. The data is loaded synchronously if necessary.
+    /// </summary>
+    /// <param name="otherData">The object to compare, or <see langword="null"/>.</param>
+    /// <returns><see langword="true"/> if the data is equal, or if there is no data and <paramref name="otherData"/> is <see langword="null"/>; otherwise, <see langword="false"/>.</returns>
     public bool DataEquals(TData? otherData)
     {
         var data = this.GetDataSynchronously();
@@ -198,6 +278,9 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
         }
     }
 
+    /// <summary>
+    /// Deletes the latest version in the storage, to simulate a damaged file. This method is for tests.
+    /// </summary>
     public void DeleteLatestStorageForTest()
         => this.GetOrCreateStorageObject().DeleteLatestStorageForTest();
 
@@ -210,12 +293,21 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     int IStructuralObject.StructuralKey { get; set; }
 
     /// <summary>
-    /// Saves the node and releases unpinned data only after a successful save when requested.
+    /// Saves the data now, and optionally removes it from memory.
     /// </summary>
-    /// <param name="storeMode">The persistence and release mode.</param>
-    /// <returns>Whether the node and its children were saved; false can indicate a locked node during try-release.</returns>
-    /// <remarks>Store-only and force-release wait for the node lock. Dispose mutation scopes before awaiting this method.</remarks>
-    /// <exception cref="IOException">A storage write fails.</exception>
+    /// <param name="storeMode">
+    /// <see cref="StoreMode.StoreOnly"/> to keep the data in memory,
+    /// <see cref="StoreMode.TryRelease"/> to release it if it is not locked, or
+    /// <see cref="StoreMode.ForceRelease"/> to wait until it can be released.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> if the data was saved, or has not changed; <see langword="false"/> if it is in use, and was not saved or released.
+    /// </returns>
+    /// <remarks>
+    /// Dispose your scopes before you await this method. Otherwise, it waits forever.<br/>
+    /// The journal and the metadata of the storage are not saved. After a crash, new data can therefore be missing. Call <see cref="CrystalControl.Store(CancellationToken)"/> if everything must be on the disk.
+    /// </remarks>
+    /// <exception cref="IOException">The data cannot be saved.</exception>
     public Task<bool> StoreData(StoreMode storeMode)
     {
         if (this.storageObject is { } storageObject)
@@ -229,13 +321,15 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     }
 
     /// <summary>
-    /// Deletes this point's data and children and prevents subsequent acquisition.
+    /// Waits until the data is not locked, and deletes it with its files, including the storage points in the data.
     /// </summary>
-    /// <param name="forceDeleteAfter">The deletion deadline passed to child objects. This point always waits for its active data scope.</param>
-    /// <param name="writeJournal">Reserved for structural compatibility; the point deletion is always journaled outside replay.</param>
-    /// <returns>
-    /// A <see cref="Task"/> representing the asynchronous delete operation.
-    /// </returns>
+    /// <param name="forceDeleteAfter">The UTC time after which locks of objects in the data are ignored. By default, there is no limit. This method always waits for the scope of this storage point.</param>
+    /// <param name="writeJournal">Not used.</param>
+    /// <returns>A task that completes when the data has been deleted.</returns>
+    /// <remarks>
+    /// Do not call this method while you hold a scope of this storage point, because it waits for the scope. Call <c>scope.UnlockAndDelete()</c> instead.<br/>
+    /// The storage point cannot be used again: assign a new <see cref="StoragePoint{TData}"/>.
+    /// </remarks>
     public virtual Task DeleteData(DateTime forceDeleteAfter = default, bool writeJournal = true)
         => ReplayScope.IsActive ? Task.CompletedTask : this.GetOrCreateStorageObject().DeleteData(forceDeleteAfter, writeJournal); // The deletion of the point has its own journal record.
 

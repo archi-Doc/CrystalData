@@ -11,7 +11,7 @@ using Tinyhand.IO;
 namespace CrystalData;
 
 /// <summary>
-/// Tracks storage objects, memory usage, save queues, and release operations.
+/// Manages the data of all storage points in memory. Use <see cref="CrystalControl.StorageControl"/>, for example to monitor the memory usage.
 /// </summary>
 public partial class StorageControl : IPersistable
 {
@@ -41,23 +41,37 @@ public partial class StorageControl : IPersistable
     private StorageObject? pinnedHead;
     private int releaseFailureTime = -1; // The time (in seconds) of the last failure of ReleaseStorage().
 
+    /// <summary>
+    /// Gets the control that this object belongs to.
+    /// </summary>
     public CrystalControl? CrystalControl { get; private set; }
 
     internal ILogger? Logger { get; set; }
 
+    /// <summary>
+    /// Gets a value indicating whether <see cref="CrystalControl.StoreAndRip"/> has started. Storage points in a storage can no longer be locked.
+    /// </summary>
     public bool IsDisposed => this.unitState == UnitState.Disposed;
 
+    /// <summary>
+    /// Gets the memory usage in bytes above which data is released. Set it with <see cref="CrystalOptions.MemoryUsageLimit"/>.
+    /// </summary>
     public long MemoryUsageLimit { get; private set; } = CrystalOptions.DefaultMemoryUsageLimit;
 
+    /// <summary>
+    /// Gets the interval of the periodic saves. Set it with <see cref="CrystalOptions.SaveInterval"/>.
+    /// </summary>
     public TimeSpan SaveInterval { get; private set; } = CrystalOptions.DefaultSaveInterval;
 
     /// <summary>
-    /// Gets an estimated memory usage.<br/>
-    /// Since obtaining the exact size of an object in memory is difficult,<br/>
-    /// the returned value should be considered an approximation.
+    /// Gets the estimated size of the data of all storage points in memory, in bytes. Pinned data is not included.
     /// </summary>
+    /// <remarks>It is the serialized size when the data was loaded, created, or saved, and at least 256 bytes for each storage point. Later changes count after the next save.</remarks>
     public long MemoryUsage => Interlocked.Read(ref this.memoryUsage);
 
+    /// <summary>
+    /// Gets the number of bytes until data is released, or 0 if the limit has been reached.
+    /// </summary>
     public long AvailableMemory
     {
         get
@@ -67,8 +81,14 @@ public partial class StorageControl : IPersistable
         }
     }
 
+    /// <summary>
+    /// Gets a value indicating whether the limit is exceeded. The least recently used data is then released in the background.
+    /// </summary>
     public bool StorageReleaseRequired => this.MemoryUsage > this.MemoryUsageLimit;
 
+    /// <summary>
+    /// Gets the size of the files of all storages in bytes, including older versions.
+    /// </summary>
     public long StorageUsage
     {
         get
@@ -88,14 +108,24 @@ public partial class StorageControl : IPersistable
 
     #endregion
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="StorageControl"/> class. It is called by <see cref="CrystalControl"/>.
+    /// </summary>
     public StorageControl()
     {
         this.lowestLockObject = new();
         this.storageMaps = [];
     }
 
+    /// <summary>
+    /// Rejects new locks of storage points. It is called by <see cref="CrystalControl.StoreAndRip"/>; do not call it directly.
+    /// </summary>
     public void Rip() => this.unitState = UnitState.Disposed;
 
+    /// <summary>
+    /// Registers the metadata of a storage. It is called when a storage is prepared; do not call it directly.
+    /// </summary>
+    /// <param name="storageMap">The metadata.</param>
     public void AddStorageMap(StorageMap storageMap)
     {
         using (this.lowestLockObject.EnterScope())

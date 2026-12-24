@@ -6,18 +6,25 @@ using Microsoft.Extensions.DependencyInjection;
 using Tinyhand.IO;
 
 /// <summary>
-/// Provides convenience methods for crystal formats, dependency injection, and journal access.
+/// Contains extension methods for the DI container and for <see cref="CrystalResult"/>. No <c>using</c> directive is needed.
 /// </summary>
 public static class CrystalExtensions
 {
+    /// <summary>
+    /// Indicates that the background tasks of CrystalData run in an independent group.
+    /// </summary>
     public const bool GroupIndependence = true;
+
+    /// <summary>
+    /// The name of the group of the background tasks.
+    /// </summary>
     public const string GroupName = "CrystalData";
 
     /// <summary>
-    /// Converts the <see cref="SaveFormat"/> to its corresponding file extension.
+    /// Gets the file extension of a format.
     /// </summary>
-    /// <param name="saveFormat">The save format to convert.</param>
-    /// <returns>The file extension corresponding to the save format.</returns>
+    /// <param name="saveFormat">The format.</param>
+    /// <returns><c>.tinyhand</c> for <see cref="SaveFormat.Utf8"/>; otherwise, <c>.th</c>.</returns>
     public static string ToExtension(this SaveFormat saveFormat)
         => saveFormat switch
         {
@@ -27,11 +34,19 @@ public static class CrystalExtensions
         };
 
     /// <summary>
-    /// Retrieve the data managed by CrystalData via <see cref="IServiceProvider"/>.
+    /// Gets the data of a registered crystal. Call <see cref="CrystalControl.PrepareAndLoad(bool, bool)"/> before.
     /// </summary>
-    /// <typeparam name="TData">The type of data.</typeparam>
-    /// <param name="provider">The <see cref="IServiceProvider"/> to retrieve the service object from.</param>
-    /// <returns>The data of type <typeparamref name="TData"/>.</returns>
+    /// <typeparam name="TData">The data type.</typeparam>
+    /// <param name="provider">The DI container.</param>
+    /// <returns>The current data, the same object as <see cref="ICrystal{TData}.Data"/>.</returns>
+    /// <exception cref="InvalidOperationException">The type is not registered, or <see cref="CrystalControl.PrepareAndLoad(bool, bool)"/> has not been called.</exception>
+    /// <exception cref="IOException">The data cannot be loaded.</exception>
+    /// <example>
+    /// <code>
+    /// var data = services.GetRequiredData&lt;AppData&gt;();
+    /// data.Count++;
+    /// </code>
+    /// </example>
     public static TData GetRequiredData<TData>(this IServiceProvider provider)
         where TData : class, ITinyhandSerializable<TData>, ITinyhandReconstructable<TData>
     {
@@ -39,11 +54,11 @@ public static class CrystalExtensions
     }
 
     /// <summary>
-    /// Tries to get a <see cref="TinyhandWriter"/> for the journal.
+    /// Gets a writer to add a record to the journal. It is used by generated code and by implementations of custom journal records.
     /// </summary>
-    /// <param name="obj">The structural object.</param>
-    /// <param name="writer">The <see cref="TinyhandWriter"/> to be retrieved.</param>
-    /// <returns><c>true</c> if the writer was successfully retrieved; otherwise, <c>false</c>.</returns>
+    /// <param name="obj">The structural object that has changed.</param>
+    /// <param name="writer">When this method returns <see langword="true"/>, the writer. Pass it to <c>AddJournalAndDispose()</c> of the root.</param>
+    /// <returns><see langword="true"/> if the object belongs to a crystal with a journal; otherwise, <see langword="false"/>.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool TryGetJournalWriter(this IStructuralObject obj, out TinyhandWriter writer)
     {
@@ -59,18 +74,18 @@ public static class CrystalExtensions
     }
 
     /// <summary>
-    /// Determines whether the <see cref="CrystalResult"/> is a success.
+    /// Determines whether an operation has succeeded.
     /// </summary>
-    /// <param name="result">The result to check.</param>
-    /// <returns><c>true</c> if the result is <see cref="CrystalResult.Success"/>; otherwise, <c>false</c>.</returns>
+    /// <param name="result">The result.</param>
+    /// <returns><see langword="true"/> if the result is <see cref="CrystalResult.Success"/>; otherwise, <see langword="false"/>.</returns>
     public static bool IsSuccess(this CrystalResult result)
         => result == CrystalResult.Success;
 
     /// <summary>
-    /// Determines whether the <see cref="CrystalResult"/> is a failure.
+    /// Determines whether an operation has not succeeded.
     /// </summary>
-    /// <param name="result">The result to check.</param>
-    /// <returns><c>true</c> if the result is not <see cref="CrystalResult.Success"/>; otherwise, <c>false</c>.</returns>
+    /// <param name="result">The result.</param>
+    /// <returns><see langword="true"/> if the result is not <see cref="CrystalResult.Success"/>; otherwise, <see langword="false"/>. It is also <see langword="true"/> for <see cref="CrystalResult.Started"/>.</returns>
     public static bool IsFailure(this CrystalResult result)
         => result != CrystalResult.Success;
 

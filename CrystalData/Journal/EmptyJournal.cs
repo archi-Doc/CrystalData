@@ -5,10 +5,13 @@ using Tinyhand.IO;
 namespace CrystalData.Journal;
 
 /// <summary>
-/// Provides a no-op journal for configurations that disable journaling.
+/// A journal that records nothing, which is used for <see cref="EmptyJournalConfiguration"/>.
 /// </summary>
 public class EmptyJournal : IJournal
 {
+    /// <summary>
+    /// Gets the shared instance.
+    /// </summary>
     public static readonly EmptyJournal Default = new();
 
     Task<CrystalResult> IJournal.Prepare(PrepareParam param)

@@ -3,13 +3,14 @@
 namespace CrystalData;
 
 /// <summary>
-/// Represents a directory path resolved relative to <see cref="CrystalOptions.GlobalDirectory"/>.
+/// Specifies a directory in <see cref="CrystalOptions.GlobalDirectory"/>.
 /// </summary>
+/// <remarks>Use it to change the location of all files with one option, for example from a local directory to Amazon S3.</remarks>
 [TinyhandObject]
 public partial record GlobalDirectoryConfiguration : DirectoryConfiguration
 {
     /// <summary>
-    /// Initializes a new instance of the <see cref="GlobalDirectoryConfiguration"/> class with an empty path.
+    /// Initializes a new instance of the <see cref="GlobalDirectoryConfiguration"/> class with an empty path, which means <see cref="CrystalOptions.GlobalDirectory"/>.
     /// </summary>
     public GlobalDirectoryConfiguration()
         : base()
@@ -17,34 +18,23 @@ public partial record GlobalDirectoryConfiguration : DirectoryConfiguration
     }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="GlobalDirectoryConfiguration"/> class with the specified directory path.
+    /// Initializes a new instance of the <see cref="GlobalDirectoryConfiguration"/> class.
     /// </summary>
-    /// <param name="directory">The directory path relative to the common root directory, as defined by <see cref="CrystalOptions.GlobalDirectory"/>.</param>
+    /// <param name="directory">The path of the directory, relative to <see cref="CrystalOptions.GlobalDirectory"/>.</param>
     public GlobalDirectoryConfiguration(string directory)
         : base(directory)
     {
     }
 
-    /// <summary>
-    /// Combines the current directory path with the specified file path and returns a new <see cref="GlobalFileConfiguration"/> instance.
-    /// </summary>
-    /// <param name="file">The file path to combine.</param>
-    /// <returns>A new <see cref="GlobalFileConfiguration"/> with the combined path.</returns>
+    /// <inheritdoc/>
     public override GlobalFileConfiguration CombineFile(string file)
         => new GlobalFileConfiguration(StorageHelper.CombineWithSlash(this.Path, StorageHelper.GetPathWithoutRoot(file)));
 
-    /// <summary>
-    /// Combines the current directory path with the specified <see cref="DirectoryConfiguration"/> and returns a new <see cref="GlobalDirectoryConfiguration"/> instance.
-    /// </summary>
-    /// <param name="directory">The directory configuration to combine.</param>
-    /// <returns>A new <see cref="GlobalDirectoryConfiguration"/> with the combined path.</returns>
+    /// <inheritdoc/>
     public override GlobalDirectoryConfiguration CombineDirectory(DirectoryConfiguration directory)
         => new GlobalDirectoryConfiguration(StorageHelper.CombineWithSlash(this.Path, StorageHelper.GetPathWithoutRoot(directory.Path)));
 
-    /// <summary>
-    /// Returns a string that represents the current <see cref="GlobalDirectoryConfiguration"/>.
-    /// </summary>
-    /// <returns>A string representation of the global directory configuration.</returns>
+    /// <inheritdoc/>
     public override string ToString()
         => $"Global directory: {this.Path}";
 }

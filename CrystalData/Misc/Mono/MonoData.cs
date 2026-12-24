@@ -7,11 +7,23 @@ using Tinyhand.IO;
 namespace CrystalData;
 
 /// <summary>
-/// Provides a thread-safe, Tinyhand-serializable key-value store with oldest-entry eviction.
+/// A thread-safe collection of keys and values with a maximum size. When it is full, the oldest entry is removed.
 /// </summary>
-/// <remarks>Writes refresh an entry's eviction order; reads do not. A capacity of zero retains no entries.</remarks>
-/// <typeparam name="TIdentifier">The key type.</typeparam>
-/// <typeparam name="TDatum">The value type.</typeparam>
+/// <typeparam name="TIdentifier">The type of the keys.</typeparam>
+/// <typeparam name="TDatum">The type of the values.</typeparam>
+/// <remarks>
+/// <b>Set the capacity</b>: the default is 0, which stores nothing. Setting a value makes the entry the newest one, reading does not.<br/>
+/// Tinyhand can serialize it, so it can be a member of saved data. Its changes are not detected: they are saved with the next snapshot, or after <c>crystal.AddToSaveQueue()</c>.
+/// </remarks>
+/// <example>
+/// <code>
+/// var cache = new MonoData&lt;int, string&gt;(capacity: 2);
+/// cache.Set(1, "A");
+/// cache.Set(2, "B");
+/// cache.Set(3, "C"); // Removes the oldest entry.
+/// var found = cache.TryGet(1, out _); // false
+/// </code>
+/// </example>
 [TinyhandObject]
 public partial class MonoData<TIdentifier, TDatum> : IMonoData<TIdentifier, TDatum>, ITinyhandSerializable<MonoData<TIdentifier, TDatum>>, ITinyhandSingleLayoutSerializable
 {
@@ -44,16 +56,17 @@ public partial class MonoData<TIdentifier, TDatum> : IMonoData<TIdentifier, TDat
     }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="MonoData{TIdentifier, TDatum}"/> class.
+    /// Initializes a new instance of the <see cref="MonoData{TIdentifier, TDatum}"/> class with a capacity of 0. Call <see cref="SetCapacity(int)"/> before you add entries.
     /// </summary>
     public MonoData()
     {
     }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="MonoData{TIdentifier, TDatum}"/> class with the specified capacity.
+    /// Initializes a new instance of the <see cref="MonoData{TIdentifier, TDatum}"/> class.
     /// </summary>
-    /// <param name="capacity">The initial capacity of the MonoData collection.</param>
+    /// <param name="capacity">The maximum number of entries. With 0, nothing is stored.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="capacity"/> is negative.</exception>
     public MonoData(int capacity)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(capacity);
@@ -155,9 +168,7 @@ public partial class MonoData<TIdentifier, TDatum> : IMonoData<TIdentifier, TDat
         }
     }
 
-    /// <summary>
-    /// Gets the number of items in the MonoData collection.
-    /// </summary>
+    /// <inheritdoc/>
     public int Count
     {
         get
@@ -170,7 +181,7 @@ public partial class MonoData<TIdentifier, TDatum> : IMonoData<TIdentifier, TDat
     }
 
     /// <summary>
-    /// Gets the capacity of the MonoData collection.
+    /// Gets the maximum number of entries.
     /// </summary>
     [IgnoreMember]
     public int Capacity => Volatile.Read(ref this.capacity);
@@ -184,10 +195,7 @@ public partial class MonoData<TIdentifier, TDatum> : IMonoData<TIdentifier, TDat
     [IgnoreMember]
     private int capacity;
 
-    /// <summary>
-    /// Sets the capacity of the MonoData collection.
-    /// </summary>
-    /// <param name="capacity">The new capacity of the MonoData collection.</param>
+    /// <inheritdoc/>
     public void SetCapacity(int capacity)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(capacity);
@@ -201,11 +209,7 @@ public partial class MonoData<TIdentifier, TDatum> : IMonoData<TIdentifier, TDat
         }
     }
 
-    /// <summary>
-    /// Sets the specified identifier and data in the MonoData collection.
-    /// </summary>
-    /// <param name="id">The identifier.</param>
-    /// <param name="value">The data associated with the identifier.</param>
+    /// <inheritdoc/>
     public void Set(in TIdentifier id, in TDatum value)
     {
         using (this.lockObject.EnterScope())
@@ -234,12 +238,7 @@ public partial class MonoData<TIdentifier, TDatum> : IMonoData<TIdentifier, TDat
         }
     }
 
-    /// <summary>
-    /// Tries to get the data associated with the specified identifier from the MonoData collection.
-    /// </summary>
-    /// <param name="id">The identifier.</param>
-    /// <param name="value">When this method returns, contains the data associated with the specified identifier, if the identifier is found; otherwise, the default value for the data type.</param>
-    /// <returns><c>true</c> if the identifier is found in the MonoData collection; otherwise, <c>false</c>.</returns>
+    /// <inheritdoc/>
     public bool TryGet(in TIdentifier id, out TDatum value)
     {
         using (this.lockObject.EnterScope())
@@ -255,11 +254,7 @@ public partial class MonoData<TIdentifier, TDatum> : IMonoData<TIdentifier, TDat
         return false;
     }
 
-    /// <summary>
-    /// Removes the specified identifier from the MonoData collection.
-    /// </summary>
-    /// <param name="id">The identifier key.</param>
-    /// <returns><c>true</c> if the identifier is successfully removed; otherwise, <c>false</c>. This method also returns <c>false</c> if the identifier was not found in the MonoData collection.</returns>
+    /// <inheritdoc/>
     public bool Remove(in TIdentifier id)
     {
         using (this.lockObject.EnterScope())

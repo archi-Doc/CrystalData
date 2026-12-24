@@ -3,22 +3,22 @@
 namespace CrystalData;
 
 /// <summary>
-/// Represents the state of a Crystal object.
+/// Specifies the state of a crystal, see <see cref="ICrystal.State"/>.
 /// </summary>
 public enum CrystalState
 {
     /// <summary>
-    /// The initial state before preparation.
+    /// The crystal has not been prepared, or its settings have been changed. The data is not saved in this state.
     /// </summary>
     Initial,
 
     /// <summary>
-    /// The state after the object has been prepared.
+    /// The crystal has been prepared. The data is saved automatically.
     /// </summary>
     Prepared,
 
     /// <summary>
-    /// The state indicating the object has been deleted.
+    /// The crystal has been deleted, see <see cref="ICrystal.Delete"/>.
     /// </summary>
     Deleted,
 }

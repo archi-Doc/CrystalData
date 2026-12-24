@@ -3,10 +3,13 @@
 namespace CrystalData.Storage;
 
 /// <summary>
-/// Provides a no-op auxiliary storage implementation.
+/// A storage without files, which is used for <see cref="EmptyStorageConfiguration"/>. All operations succeed without an effect.
 /// </summary>
 public partial class EmptyStorage : IStorage
 {
+    /// <summary>
+    /// Gets the shared instance.
+    /// </summary>
     public static readonly EmptyStorage Default = new();
 
     int IStorage.NumberOfHistoryFiles => 0;

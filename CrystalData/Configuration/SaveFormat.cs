@@ -2,21 +2,23 @@
 
 namespace CrystalData;
 
+/// <summary>
+/// Specifies the format of saved data.
+/// </summary>
 public enum SaveFormat
 {
     /// <summary>
-    /// The save format is specified in <see cref="CrystalOptions"/>.<br/>
-    /// If not specified, data is saved in binary format.
+    /// Uses <see cref="CrystalOptions.DefaultSaveFormat"/>, which is <see cref="Binary"/> unless it is changed.
     /// </summary>
     Default,
 
     /// <summary>
-    /// Data is saved in binary format.
+    /// The binary format of Tinyhand, which is small and fast. The extension is <c>.th</c>.
     /// </summary>
     Binary,
 
     /// <summary>
-    /// Data is saved in utf-8 format.
+    /// The text format of Tinyhand (UTF-8), which can be read and edited. The extension is <c>.tinyhand</c>.
     /// </summary>
     Utf8,
 }

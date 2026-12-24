@@ -7,17 +7,32 @@ using System.Runtime.CompilerServices;
 namespace CrystalData.Filer;
 
 /// <summary>
-/// Provides queued, path-serialized execution for filer implementations.
+/// The base class for implementations of <see cref="IFiler"/>. It queues the operations, and keeps the order of the operations on the same path.
 /// </summary>
+/// <remarks>A derived class implements <c>ProcessJobAsync()</c>, which executes one <see cref="FilerWork"/>, and <see cref="IFiler.PrepareAndCheck(PrepareParam, PathConfiguration)"/>.</remarks>
 public abstract class FilerBase : ReusableJobWorker<FilerWork>, IFiler
 {
+    /// <summary>
+    /// The number of operations that are executed at the same time.
+    /// </summary>
     public const int DefaultConcurrentTasks = 4;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="FilerBase"/> class, with paths that are compared by case.
+    /// </summary>
+    /// <param name="root">The root of the background tasks.</param>
+    /// <param name="poolCapacity">The number of <see cref="FilerWork"/> objects to keep for reuse.</param>
     public FilerBase(ExecutionRoot root, int poolCapacity = 32)
         : this(root, poolCapacity, StringComparer.Ordinal)
     {
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="FilerBase"/> class.
+    /// </summary>
+    /// <param name="root">The root of the background tasks.</param>
+    /// <param name="poolCapacity">The number of <see cref="FilerWork"/> objects to keep for reuse.</param>
+    /// <param name="pathComparer">The comparer that determines whether two paths are the same file.</param>
     protected FilerBase(ExecutionRoot root, int poolCapacity, StringComparer pathComparer)
         : base(root.GetCrystalDataGroup(), null, poolCapacity)
     {
@@ -25,6 +40,10 @@ public abstract class FilerBase : ReusableJobWorker<FilerWork>, IFiler
         this.pathToLastWork = new(pathComparer);
     }
 
+    /// <summary>
+    /// Returns the name of the filer.
+    /// </summary>
+    /// <returns>The text for logs and messages.</returns>
     public override string ToString()
         => $"FilerBase";
 
@@ -32,6 +51,9 @@ public abstract class FilerBase : ReusableJobWorker<FilerWork>, IFiler
 
     bool IFiler.SupportsPartialWrite => true;
 
+    /// <summary>
+    /// Gets or sets the control, which is set by <see cref="IFiler.PrepareAndCheck(PrepareParam, PathConfiguration)"/>.
+    /// </summary>
     protected CrystalControl? CrystalControl { get; set; }
 
     private readonly Lock queueLock = new();
@@ -40,10 +62,11 @@ public abstract class FilerBase : ReusableJobWorker<FilerWork>, IFiler
     #endregion
 
     /// <summary>
-    /// Enqueues work in submission order for its path, including work waiting behind an active operation.
+    /// Queues an operation. It is executed after the operations on the same path that were queued before.
     /// </summary>
-    /// <param name="work">The initialized job.</param>
-    /// <returns>A completed task once the job has been queued.</returns>
+    /// <param name="work">The operation, which has been initialized and not been queued yet.</param>
+    /// <returns>A completed task. The operation itself has not been completed.</returns>
+    /// <exception cref="InvalidOperationException">The operation has already been queued.</exception>
     public new Task Add(FilerWork work)
     {
         using (this.queueLock.EnterScope())
@@ -171,13 +194,14 @@ public abstract class FilerBase : ReusableJobWorker<FilerWork>, IFiler
     }
 
     /// <summary>
-    /// Gets the identity used to serialize operations on one path.
+    /// Gets the text that identifies a file. Operations with the same text are executed in order.
     /// </summary>
-    /// <param name="path">The requested path.</param>
-    /// <returns>The path identity.</returns>
+    /// <param name="path">The path of the operation.</param>
+    /// <returns>The identifying text. The default implementation returns the path itself.</returns>
     protected virtual string GetQueuePath(string path)
         => path;
 
+    /// <inheritdoc/>
     protected override void OnJobFinished(FilerWork job)
     {
         job.ReturnWriteData(); // Also release writes aborted before their processor starts.
