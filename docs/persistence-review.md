@@ -84,6 +84,20 @@ Selected hand-written file coverage:
 
 Coverage gaps remain in guards against use before preparation, cancellation, the hardware-specific paths of `RsCoder`, and guards against malformed journals. These measurements describe exercised code, not proof that all races or corruption scenarios are excluded.
 
+## Later changes
+
+The sections above describe version 0.52.0. Later versions changed the following behavior:
+
+| Version | Change |
+| --- | --- |
+| 0.54.0 | The capacity of the journal is enforced. A file is deleted only after all changes in it have been saved in snapshots and storage files. Changes in the journal are also kept if the application saves its data after a failed start. |
+| 0.55.0 | A journal file that is required, but cannot be read, is reported as a failure that can be retried, like a snapshot. The data is not accessible and not saved until the file has been read. A damaged journal file affects only the data that depends on it. |
+| 0.55.0 | Automatic saves no longer wait for locked storage points. A cancellation ends the wait of `Store` for a locked storage point, and the metadata of the data that has already been saved is still written. |
+| 0.55.0 | Storage files that a crash has left without a record in the metadata are deleted after the next start. They are kept if metadata, journal files, or storage files have been lost, or if they were written shortly before the start. |
+| 0.55.0 | Removed API without effect: `CrystalSource`, `CrystalSourceAndResult`, `YesOrNoOrYesToAll`, `StoragePointState`, `AddStorageResult.DuplicatePath` and `NoStorageKey`, `StorageId.Extension` and `Empty`, `CrystalOptions.SaveInterval`, `StorageControl.SaveInterval`, `ICrystalDataQuery.NoSupplementFile` and `InconsistentJournal`, and the parameter of `StoragePoint.AddToSaveQueue`. |
+
+If a crash also loses the latest records of the journal, a file can remain that is listed in the index of the storage, but does not belong to a storage point. Such files are not deleted, because applications can add files to the index with `IStorage`.
+
 ## Reproduction
 
 ```shell

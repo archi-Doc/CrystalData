@@ -4,12 +4,6 @@ namespace CrystalData.UserInterface;
 
 internal class CrystalDataQueryNo : ICrystalDataQuery
 {
-    Task<AbortOrContinue> ICrystalDataQuery.NoSupplementFile()
-        => Task.FromResult(AbortOrContinue.Continue);
-
-    Task<AbortOrContinue> ICrystalDataQuery.InconsistentJournal(string path)
-        => Task.FromResult(AbortOrContinue.Continue);
-
     Task<AbortOrContinue> ICrystalDataQuery.FailedToLoad(FileConfiguration configuration, CrystalResult result)
         => Task.FromResult(AbortOrContinue.Continue);
 

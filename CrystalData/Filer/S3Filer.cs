@@ -337,7 +337,7 @@ RepeatList:
                 {// Collections are null by default in AWS SDK v4.
                     foreach (var x in objects)
                     {
-                        list.Add(new(x.Key, x.Size ?? 0));
+                        list.Add(new(x.Key, x.Size ?? 0, x.LastModified?.ToUniversalTime() ?? default));
                     }
                 }
 

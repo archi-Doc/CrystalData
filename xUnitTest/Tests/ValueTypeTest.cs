@@ -227,9 +227,10 @@ public class ValueTypeTest
     [Fact]
     public void ResultsContainTheStatusAndTheData()
     {
-        var file = new PathInformation("file", 0);
+        var file = new PathInformation("file", 0, DateTime.UnixEpoch);
         Assert.True(file.IsFile);
         Assert.False(file.IsDirectory);
+        Assert.Equal(DateTime.UnixEpoch, file.LastWriteTime);
         Assert.Contains("file", file.ToString());
         var directory = new PathInformation("directory");
         Assert.True(directory.IsDirectory);
@@ -247,11 +248,6 @@ public class ValueTypeTest
         Assert.Contains("4", owner.ToString());
         owner.Return();
         Assert.True(new CrystalMemoryOwnerResult(CrystalResult.NotFound).IsFailure);
-
-        var source = new CrystalSourceAndResult(default, CrystalResult.Success);
-        Assert.True(source.IsSuccess);
-        Assert.Equal(default, source.Source);
-        Assert.False(new CrystalSourceAndResult(default, CrystalResult.NotFound).IsSuccess);
 
         Assert.True(new CrystalObjectResult<string>(CrystalResult.Success, "a").IsSuccess);
         Assert.True(new CrystalObjectResult<string>(CrystalResult.NotFound).IsFailure);

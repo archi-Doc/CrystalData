@@ -12,20 +12,7 @@ namespace CrystalData.UserInterface;
 public interface ICrystalDataQuery
 {
     /// <summary>
-    /// <b>Not called at present.</b> It is reserved for a missing supplement file.
-    /// </summary>
-    /// <returns><see cref="AbortOrContinue.Continue"/> to continue; <see cref="AbortOrContinue.Abort"/> to stop loading.</returns>
-    Task<AbortOrContinue> NoSupplementFile();
-
-    /// <summary>
-    /// <b>Not called at present.</b> It is reserved for data that is newer than the journal.
-    /// </summary>
-    /// <param name="path">The path of the data.</param>
-    /// <returns><see cref="AbortOrContinue.Continue"/> to continue; <see cref="AbortOrContinue.Abort"/> to stop loading.</returns>
-    Task<AbortOrContinue> InconsistentJournal(string path);
-
-    /// <summary>
-    /// Called if a file exists but cannot be read, or if a crystal with <see cref="CrystalConfiguration.RequiredForLoading"/> was saved before but has no valid data.
+    /// Called if a snapshot exists but cannot be read, or if a crystal with <see cref="CrystalConfiguration.RequiredForLoading"/> was saved before but has no valid data.
     /// </summary>
     /// <param name="configuration">The file.</param>
     /// <param name="result">The reason, for example <see cref="CrystalResult.FileOperationError"/>, <see cref="CrystalResult.NotFound"/>, or <see cref="CrystalResult.CorruptedData"/>.</param>

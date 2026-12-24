@@ -76,6 +76,11 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
     internal ulong UnsavedPosition => this.unsavedPosition;
 
     /// <summary>
+    /// Gets a value indicating whether the map and its storage objects include the changes in the journal.
+    /// </summary>
+    internal bool IsReplayed => this.CrystalObject is not { ReplayResult: not CrystalResult.Success, };
+
+    /// <summary>
     /// Gets the size of the files of the storage in bytes, including older versions.
     /// </summary>
     public long StorageUsage => this.Storage.StorageUsage;
@@ -230,7 +235,7 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
             this.replayedObjects = null;
             foreach (var x in replayedObjects.Keys)
             {
-                if (!await x.CompleteReplay().ConfigureAwait(false))
+                if (!await x.CompleteReplay(true).ConfigureAwait(false))
                 {
                     result = false;
                 }
@@ -337,6 +342,41 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
         {
             return this.StorageObjects.PointIdChain.TryGetValue(pointId, out var x) &&
                 (x.storageId0.FileId == fileId || x.storageId1.FileId == fileId || x.storageId2.FileId == fileId);
+        }
+    }
+
+    /// <summary>
+    /// Gets the storage files of all points, including older versions.
+    /// </summary>
+    /// <param name="files">The files to be searched for, or <see langword="null"/> to get all files.</param>
+    /// <returns>The numbers of the files.</returns>
+    internal uint[] GetReferencedFiles(HashSet<uint>? files = default)
+    {
+        if (files?.Count == 0)
+        {
+            return [];
+        }
+
+        var list = new List<uint>();
+        using (this.StorageObjectsLock.EnterScope())
+        {
+            foreach (var x in this.StorageObjects)
+            {
+                Add(x.storageId0);
+                Add(x.storageId1);
+                Add(x.storageId2);
+            }
+        }
+
+        return list.ToArray();
+
+        void Add(in StorageId storageId)
+        {
+            var file = SimpleStorage.FileIdToFile(storageId.FileId);
+            if (file != 0 && files?.Contains(file) != false)
+            {
+                list.Add(file);
+            }
         }
     }
 

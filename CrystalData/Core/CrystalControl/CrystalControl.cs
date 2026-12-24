@@ -58,7 +58,7 @@ public partial class CrystalControl
     /// </summary>
     public const string Utf8Extension = ".tinyhand";
     internal const int MaximumDelaySeconds = int.MaxValue / 2; // Keeps SystemTimeInSeconds + delay from overflowing.
-    private const int MaximumRangeLength = 1024 * 1024 * 4; // The journal is read by book if the range is longer than this.
+    private const int MaximumRangeLength = 1024 * 1024 * 4; // The maximum length of the journal that is indexed at once, unless a book is longer.
 
     private static readonly Dictionary<uint, ReplayTarget> EmptyReplayTargets = new();
 
@@ -130,6 +130,16 @@ public partial class CrystalControl
     /// </summary>
     internal bool RequiresReplay => this.Journal is not null && !this.CrystalSupplement.IsRip;
 
+    /// <summary>
+    /// Gets a value indicating whether the journal could not be applied to some of the loaded crystals, because a file cannot be read.
+    /// </summary>
+    internal bool HasIncompleteReplay => this.incompleteReplays.Count > 0;
+
+    /// <summary>
+    /// Gets the time (UTC) when the first call of <see cref="PrepareAndLoad(bool, bool)"/> started.
+    /// </summary>
+    internal DateTime StartTime { get; private set; }
+
     private readonly CrystalControlConfiguration configuration;
     private readonly CrystalControlCore crystalControlCore;
     private readonly JournalLimiter journalLimiter;
@@ -143,6 +153,8 @@ public partial class CrystalControl
     private readonly ConcurrentQueue<(ICrystalInternal Crystal, IStructuralObject Data)> replayQueue = new(); // Loaded crystals
     private readonly Dictionary<uint, (ulong Start, ulong End)> unclaimedRecords = new(); // Lock:replayLock The range of the records of each plane whose crystal has not been loaded.
     private readonly HashSet<uint> claimedPlanes = new(); // Lock:replayLock The planes whose crystals have been loaded.
+    private readonly List<JournalReplay> incompleteReplays = new(); // Lock:replayLock The replays that are continued later, because a journal file cannot be read.
+    private readonly ConcurrentQueue<SimpleStorage> storagesToClean = new(); // The storages that may contain files left by the previous session.
     private ulong indexedPosition; // Lock:replayLock The records from this position to the end of the replay are included in unclaimedRecords.
     private ulong replayEndPosition; // Lock:replayLock (write) The journal position when the replay started, or 0.
 
@@ -652,7 +664,6 @@ public partial class CrystalControl
     /// <remarks>
     /// If the previous shutdown was not clean, the changes in the journal are applied to the data.
     /// Data that cannot be read is not replaced: after a failure, correct the cause, and call this method again.
-    /// This does not apply to journal files: if one cannot be read, an error is logged, and the changes in it are lost.
     /// After a success, further calls have no effect.
     /// </remarks>
     public async Task<CrystalResult> PrepareAndLoad(bool useQuery = true, bool loadCrystals = true)
@@ -661,6 +672,10 @@ public partial class CrystalControl
         if (this.preparationCompleted)
         {
             return CrystalResult.Success;
+        }
+        else if (this.StartTime == default)
+        {
+            this.StartTime = DateTime.UtcNow;
         }
 
         if (!this.IsPrepared)
@@ -718,16 +733,34 @@ public partial class CrystalControl
         {// Rip failure -> Read journal
             this.Logger.GetWriter(LogLevel.Warning)?.Write(CrystalDataHashed.CrystalSupplement.RipFailure);
 
+            if (this.HasIncompleteReplay)
+            {// The previous call could not read the journal.
+                result = await this.ReadJournal().ConfigureAwait(false);
+                if (result.IsFailure())
+                {
+                    return result;
+                }
+            }
+
             // Load all crystals
+            CrystalResult replayResult;
             try
             {
                 result = await this.LoadAllCrystalsCore(useQuery).ConfigureAwait(false);
             }
             finally
             {// Read journal. This is necessary even if some crystals could not be loaded: otherwise, the changes of the others would be lost when they are saved.
-                await this.ReadJournal().ConfigureAwait(false);
+                replayResult = await this.ReadJournal().ConfigureAwait(false);
+                if (replayResult.IsFailure())
+                {// The data does not include all changes, so it must not be used or saved until the journal can be read.
+                    foreach (var x in this.crystals.GetCrystals(true))
+                    {
+                        await x.SuspendLoading().ConfigureAwait(false);
+                    }
+                }
             }
 
+            result = result.IsFailure() ? result : replayResult;
             if (result.IsFailure())
             {
                 return result;
@@ -742,9 +775,12 @@ public partial class CrystalControl
     /// <summary>
     /// Saves all crystals, the data of all storage points, the journal, and the metadata. The data stays in memory.
     /// </summary>
-    /// <param name="cancellationToken">A token to cancel the operation. Data that has already been saved stays saved. The wait for a locked storage point is not canceled.</param>
+    /// <param name="cancellationToken">A token to cancel the operation, including the wait for a locked storage point. Data that has already been saved stays saved.</param>
     /// <returns>A task that completes when everything has been written.</returns>
-    /// <remarks>Data that has not changed is not written. Do not hold a lock or a <see cref="DataScope{TData}"/> of the data while you await this method, because it waits for them.</remarks>
+    /// <remarks>
+    /// Data that has not changed is not written. Do not hold a lock or a <see cref="DataScope{TData}"/> of the data while you await this method, because it waits for them.<br/>
+    /// Locked storage points are saved last. To limit the wait, use a token that is canceled after some time: the locked data is then saved in the background later.
+    /// </remarks>
     /// <exception cref="IOException">Some data could not be saved. The automatic saves try it again.</exception>
     /// <exception cref="OperationCanceledException">The operation was canceled.</exception>
     public Task Store(CancellationToken cancellationToken = default)
@@ -756,8 +792,9 @@ public partial class CrystalControl
     /// <param name="cancellationToken">A token to cancel the operation. Data that has already been saved stays saved.</param>
     /// <returns>A task that completes when everything has been written.</returns>
     /// <remarks>
-    /// Do not use references to the old data afterwards, because their changes are not saved. Get the data again from <see cref="ICrystal{TData}.Data"/>.<br/>
-    /// The method waits for locked storage points, and up to <see cref="CrystalOptions.TimeoutUntilForcedRelease"/> for the writers of <c>RepeatableRead</c> collections. Pinned storage points stay in memory.
+    /// Do not use references to the old data afterwards, because their changes are not saved. Get the data again from <see cref="ICrystal{TData}.Data"/>, also after a cancellation or a failure.<br/>
+    /// The method waits for locked storage points, and up to <see cref="CrystalOptions.TimeoutUntilForcedRelease"/> for the writers of <c>RepeatableRead</c> collections. Pinned storage points stay in memory.<br/>
+    /// If it is canceled while such a writer is active, the collection does not accept new writers until this method is called again, and completes.
     /// </remarks>
     /// <exception cref="IOException">Some data could not be saved.</exception>
     /// <exception cref="OperationCanceledException">The operation was canceled.</exception>
@@ -1109,16 +1146,29 @@ public partial class CrystalControl
     {
         if (this.RequiresReplay && data is IStructuralObject structuralObject)
         {
+            crystal.ReplayResult = CrystalResult.NotStarted; // The data is not saved until the journal has been applied.
             this.replayQueue.Enqueue((crystal, structuralObject));
         }
     }
 
     /// <summary>
-    /// Restores the crystals loaded after <see cref="PrepareAndLoad(bool, bool)"/> started to replay the journal (e.g. crystals created dynamically).
+    /// Applies the journal to a crystal loaded after <see cref="PrepareAndLoad(bool, bool)"/> started to replay the journal (e.g. a crystal created dynamically).
     /// </summary>
-    /// <returns>A task that completes when the loaded data is up-to-date.</returns>
-    internal Task ReplayLoadedCrystals()
-        => Volatile.Read(ref this.replayEndPosition) == 0 ? Task.CompletedTask : this.ReadJournal();
+    /// <param name="crystal">The crystal that was added by <see cref="AddReplayTarget(ICrystalInternal, object)"/>.</param>
+    /// <returns>
+    /// <see cref="CrystalResult.Success"/> if the data is up-to-date, or if <see cref="PrepareAndLoad(bool, bool)"/> is going to apply the journal; otherwise, the reason why the journal cannot be read.
+    /// The next call continues the replay.
+    /// </returns>
+    internal async Task<CrystalResult> ReplayLoadedCrystal(ICrystalInternal crystal)
+    {
+        if (crystal.ReplayResult.IsSuccess() || Volatile.Read(ref this.replayEndPosition) == 0)
+        {
+            return CrystalResult.Success;
+        }
+
+        await this.ReadJournal(crystal).ConfigureAwait(false);
+        return crystal.ReplayResult;
+    }
 
     /// <summary>
     /// Gets the journal position from which the records are applied to the latest storage file of a storage point.
@@ -1179,6 +1229,38 @@ public partial class CrystalControl
         }
     }
 
+    /// <summary>
+    /// Examines a storage after an unclean shutdown.
+    /// </summary>
+    /// <param name="storage">The storage.</param>
+    internal void AddStorageToClean(SimpleStorage storage)
+        => this.storagesToClean.Enqueue(storage);
+
+    /// <summary>
+    /// Deletes a part of the files that the previous session has left in the storages. This method is called every second.
+    /// </summary>
+    /// <param name="duration">The time after which the method returns, so that it does not delay the saves.</param>
+    /// <returns>A task that represents the operation.</returns>
+    internal async Task CleanStorages(TimeSpan duration)
+    {
+        if (!this.storagesToClean.TryDequeue(out var storage))
+        {
+            return;
+        }
+
+        try
+        {
+            if (!await storage.DeleteUnlistedFiles(duration).ConfigureAwait(false))
+            {
+                this.storagesToClean.Enqueue(storage);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {// Keep the background task running (it would stop saving and releasing everything).
+            this.Logger.GetWriter(LogLevel.Error)?.Write($"Failed to examine the storage files: {ex.Message}");
+        }
+    }
+
     internal bool UpdateTime()
     {
         var previous = this.SystemTimeInSeconds;
@@ -1222,7 +1304,7 @@ public partial class CrystalControl
                 try
                 {
                     var saveResult = await tempArray[i].StoreData(StoreMode.StoreOnly, cancellationToken).ConfigureAwait(false);
-                    if (saveResult.IsFailure() && saveResult != CrystalResult.NotPrepared && saveResult != CrystalResult.Deleted)
+                    if (saveResult is not (CrystalResult.Success or CrystalResult.NotStarted or CrystalResult.DataIsLocked or CrystalResult.NotPrepared or CrystalResult.Deleted))
                     {
                         this.Logger.GetWriter(LogLevel.Error)?.Write($"Queued crystal save failed: {saveResult}");
                     }
@@ -1283,45 +1365,91 @@ public partial class CrystalControl
     }
 
     /// <summary>
-    /// Applies the journal records added before the unclean shutdown to the crystals loaded since the last call.
+    /// Applies the journal records added before the unclean shutdown to the crystals loaded since the last call, and continues the replays that were interrupted.
     /// </summary>
-    private async Task ReadJournal()
+    /// <param name="crystal">The crystal whose replay is continued, or <see langword="null"/> to continue all replays.</param>
+    /// <returns><see cref="CrystalResult.Success"/>, or the reason why a journal file cannot be read. No record is skipped: the next call continues with the same file.</returns>
+    private async Task<CrystalResult> ReadJournal(ICrystalInternal? crystal = default)
     {
-        if (this.Journal is not { } journal)
+        if (this.Journal is not SimpleJournal journal)
         {
-            return;
+            return CrystalResult.Success;
         }
 
         using var lockScope = await this.replayLock.EnterScopeAsync().ConfigureAwait(false);
         if (this.replayEndPosition == 0)
         {// The records added from now on are already reflected in the crystals.
-            this.indexedPosition = journal.GetCurrentPosition();
-            Interlocked.Exchange(ref this.replayEndPosition, this.indexedPosition); // Crystals added to the queue after this are processed by ReplayLoadedCrystals().
+            this.indexedPosition = ((IJournal)journal).GetCurrentPosition();
+            Interlocked.Exchange(ref this.replayEndPosition, this.indexedPosition); // Crystals added to the queue after this are processed by ReplayLoadedCrystal().
         }
 
-        var targets = this.GetReplayTargets(journal.GetStartingPosition());
-        if (targets is null)
+        var result = CrystalResult.Success;
+        foreach (var x in this.incompleteReplays.ToArray())
         {
-            return;
-        }
-
-        // Load journal
-        var (startPosition, endPosition) = this.GetReplayRange(targets);
-        var position = startPosition;
-        var failure = false;
-        while (position.CircularCompareTo(endPosition) < 0)
-        {
-            var journalResult = await ReadRecords(journal, position, endPosition).ConfigureAwait(false);
-            if (journalResult.NextPosition == 0)
+            if (crystal is null || x.Contains(crystal))
             {
-                failure = true;
-                break;
+                await Continue(x).ConfigureAwait(false);
+            }
+        }
+
+        // Crystals that are loaded at the start share one replay. The others are replayed separately, since each of them can fail.
+        while (this.GetReplayTargets(((IJournal)journal).GetStartingPosition(), crystal is not null) is { } targets)
+        {
+            var (startPosition, endPosition) = this.GetReplayRange(targets);
+            var replay = new JournalReplay(targets, startPosition, endPosition);
+            this.incompleteReplays.Add(replay);
+            await Continue(replay).ConfigureAwait(false);
+        }
+
+        return result;
+
+        async Task Continue(JournalReplay replay)
+        {
+            var replayResult = await this.Replay(journal, replay).ConfigureAwait(false);
+            if (replayResult.IsSuccess())
+            {
+                this.incompleteReplays.Remove(replay);
+            }
+            else
+            {
+                result = replayResult;
+            }
+        }
+    }
+
+    private async Task<CrystalResult> Replay(SimpleJournal journal, JournalReplay replay)
+    {// Lock:replayLock
+        var failure = false;
+        var endPosition = replay.EndPosition;
+        while (replay.Position.CircularCompareTo(endPosition) < 0)
+        {
+            var journalResult = await journal.ReadBooks(replay.Position, endPosition).ConfigureAwait(false);
+            if (journalResult.Result.IsUnreadable())
+            {// The file may be readable later.
+                this.Logger.GetWriter(LogLevel.Error)?.Write(CrystalDataHashed.Journal.Unreadable, journalResult.Result.ToString());
+                replay.Interrupt(journalResult.Result);
+                return journalResult.Result;
+            }
+            else if (journalResult.Result.IsFailure())
+            {
+                if (journalResult.Position.CircularCompareTo(replay.Position) > 0)
+                {// The records before the lost ones are applied first.
+                    endPosition = journalResult.Position;
+                }
+                else
+                {
+                    this.SkipLostRecords(replay, journal.GetNextBookPosition(replay.Position));
+                    endPosition = replay.EndPosition;
+                }
+
+                continue;
             }
 
             try
             {
-                if (!this.ProcessJournal(targets, position, endPosition, journalResult.Data.Memory, ref failure))
+                if (!this.ProcessJournal(replay.Targets, replay.Position, endPosition, journalResult.Data.Memory, ref failure))
                 {
+                    this.SkipLostRecords(replay, replay.EndPosition);
                     break;
                 }
             }
@@ -1330,31 +1458,47 @@ public partial class CrystalControl
                 journalResult.Data.Return();
             }
 
-            position = journalResult.NextPosition;
+            replay.Position = journalResult.Position;
+            if (replay.Position == endPosition)
+            {
+                endPosition = replay.EndPosition;
+            }
         }
 
-        if (position.CircularCompareTo(endPosition) >= 0)
+        if (!replay.HasLostRecords)
         {
-            this.indexedPosition = Arc.BaseHelper.CircularMin(this.indexedPosition, startPosition);
+            this.indexedPosition = Arc.BaseHelper.CircularMin(this.indexedPosition, replay.StartPosition);
         }
 
-        this.Logger.GetWriter(LogLevel.Debug)?.Write($"Journal read {startPosition} - {endPosition}");
+        this.Logger.GetWriter(LogLevel.Debug)?.Write($"Journal read {replay.StartPosition} - {replay.EndPosition}");
         StringBuilder? restored = default;
-        foreach (var x in targets.Values)
+        foreach (var x in replay.Targets)
         {
-            if (!await x.Complete().ConfigureAwait(false))
+            if (!await x.Value.Complete().ConfigureAwait(false))
             {
                 failure = true;
             }
 
-            if (x.IsRestored)
+            this.unclaimedRecords.Remove(x.Key);
+            if (x.Value.IsIncomplete)
+            {
+                await x.Value.Crystal.ReportDataLoss().ConfigureAwait(false);
+            }
+
+            x.Value.Crystal.ReplayResult = CrystalResult.Success;
+            if (x.Value.HasLostRecords)
+            {// New changes can be restored only if they follow a snapshot that does not require the lost records.
+                x.Value.RequestSave(this.replayEndPosition);
+            }
+
+            if (x.Value.IsRestored)
             {
                 restored ??= new();
-                restored.Append($"{x.Crystal.DataType.FullName}, ");
+                restored.Append($"{x.Value.Crystal.DataType.FullName}, ");
             }
         }
 
-        if (failure)
+        if (failure || replay.HasLostRecords)
         {
             this.Logger.GetWriter(LogLevel.Error)?.Write(CrystalDataHashed.Journal.ReadFailure);
         }
@@ -1363,29 +1507,24 @@ public partial class CrystalControl
         {
             this.Logger.GetWriter(LogLevel.Error)?.Write(CrystalDataHashed.Journal.Restored, restored.ToString());
         }
+
+        return CrystalResult.Success;
     }
 
-    private static Task<(ulong NextPosition, BytePool.RentedMemory Data)> ReadRecords(IJournal journal, ulong start, ulong end)
+    /// <summary>
+    /// Continues the replay after the records that have been lost.
+    /// </summary>
+    private void SkipLostRecords(JournalReplay replay, ulong position)
     {
-        if (journal is SimpleJournal simpleJournal && end - start <= MaximumRangeLength)
+        replay.HasLostRecords = true;
+        replay.Position = position == 0 ? replay.EndPosition : Arc.BaseHelper.CircularMin(position, replay.EndPosition);
+        foreach (var x in replay.Targets.Values)
         {
-            return ReadRange(simpleJournal, start, end);
+            if (x.SkipLostRecords(replay.Position))
+            {
+                this.Logger.GetWriter(LogLevel.Error)?.Write(CrystalDataHashed.Journal.Lost, x.Crystal.DataType.FullName ?? string.Empty);
+            }
         }
-
-        return journal.ReadJournalAsync(start); // Read by book
-    }
-
-    private static async Task<(ulong NextPosition, BytePool.RentedMemory Data)> ReadRange(SimpleJournal journal, ulong start, ulong end)
-    {
-        var length = (int)(end - start);
-        var rentMemory = BytePool.Default.Rent(length).AsMemory(0, length);
-        if (await journal.ReadJournalAsync(start, end, rentMemory.Memory).ConfigureAwait(false))
-        {
-            return (end, rentMemory);
-        }
-
-        rentMemory.Return();
-        return default;
     }
 
     /// <summary>
@@ -1400,8 +1539,8 @@ public partial class CrystalControl
         // The journal is read backwards, since the records from the indexed position must be complete.
         var length = Math.Min(this.indexedPosition - startingPosition, MaximumRangeLength);
         var start = Arc.BaseHelper.CircularMax(journal.GetBookPosition(this.indexedPosition - length), startingPosition);
-        var result = await ReadRange(journal, start, this.indexedPosition).ConfigureAwait(false);
-        if (result.NextPosition == 0)
+        var result = await journal.ReadRange(start, this.indexedPosition).ConfigureAwait(false);
+        if (result.Result.IsFailure())
         {
             return false;
         }
@@ -1430,10 +1569,15 @@ public partial class CrystalControl
             position = Arc.BaseHelper.CircularMin(position, x.Start);
         }
 
+        foreach (var x in this.incompleteReplays)
+        {
+            position = Arc.BaseHelper.CircularMin(position, x.StartPosition);
+        }
+
         return position;
     }
 
-    private Dictionary<uint, ReplayTarget>? GetReplayTargets(ulong firstPosition)
+    private Dictionary<uint, ReplayTarget>? GetReplayTargets(ulong firstPosition, bool isSingle)
     {
         if (firstPosition == 0)
         {// No journal books
@@ -1441,10 +1585,22 @@ public partial class CrystalControl
         }
 
         Dictionary<uint, ReplayTarget>? targets = default;
-        while (this.replayQueue.TryDequeue(out var x))
-        {
+        while (this.replayQueue.TryPeek(out var x))
+        {// Lock:replayLock
             var plane = x.Crystal.Waypoint.Plane;
+            if (targets?.ContainsKey(plane) == true)
+            {// Another object uses the same file.
+                break;
+            }
+
+            this.replayQueue.TryDequeue(out _);
             this.claimedPlanes.Add(plane);
+            foreach (var y in this.incompleteReplays)
+            {// The application may discard a crystal that could not be loaded, and create another one for the same file.
+                y.Remove(plane);
+            }
+
+            this.incompleteReplays.RemoveAll(y => y.Targets.Count == 0);
             var target = new ReplayTarget(x.Crystal, x.Data);
             if (target.StartingPosition.CircularCompareTo(firstPosition) < 0)
             {// The records have been deleted because of the capacity, or lost.
@@ -1454,6 +1610,7 @@ public partial class CrystalControl
             if (target.StartingPosition.CircularCompareTo(this.replayEndPosition) >= 0)
             {// Up-to-date
                 this.unclaimedRecords.Remove(plane);
+                x.Crystal.ReplayResult = CrystalResult.Success;
                 continue;
             }
 
@@ -1464,12 +1621,17 @@ public partial class CrystalControl
                 {// Later changes are not applied to the data, since they depend on the lost ones. New changes require a snapshot that follows them.
                     x.Crystal.RequestSave(true);
                     this.unclaimedRecords.Remove(plane);
+                    x.Crystal.ReplayResult = CrystalResult.Success;
                     continue;
                 }
             }
 
             targets ??= new();
-            targets.TryAdd(plane, target);
+            targets.Add(plane, target);
+            if (isSingle)
+            {
+                break;
+            }
         }
 
         return targets;
@@ -1483,8 +1645,8 @@ public partial class CrystalControl
         {
             var position = x.Value.StartingPosition;
             var isIndexed = position.CircularCompareTo(this.indexedPosition) >= 0;
-            if (this.unclaimedRecords.Remove(x.Key, out var range))
-            {
+            if (this.unclaimedRecords.TryGetValue(x.Key, out var range))
+            {// It is removed when the records have been applied.
                 end = Arc.BaseHelper.CircularMax(end, range.End);
                 if (isIndexed)
                 {
@@ -1576,7 +1738,24 @@ public partial class CrystalControl
 
     private async Task Store(bool terminate, StoreMode storeMode, CancellationToken cancellationToken)
     {
-        using var storeScope = await this.storeLock.EnterScopeAsync().ConfigureAwait(false);
+        if (!await this.storeLock.EnterAsync(cancellationToken).ConfigureAwait(false))
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+
+        try
+        {
+            StoreContext.Current = new() { IncludesStorageObjects = true, CancellationToken = cancellationToken, };
+            await this.StoreAll(terminate, storeMode, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            this.storeLock.Exit();
+        }
+    }
+
+    private async Task StoreAll(bool terminate, StoreMode storeMode, CancellationToken cancellationToken)
+    {// Lock:storeLock
         cancellationToken.ThrowIfCancellationRequested();
         var goshujin = new ReleaseTask.GoshujinClass();
         var crystals = this.crystals.GetCrystals(false);
@@ -1595,37 +1774,33 @@ public partial class CrystalControl
             releaseTasks[i] = StoreTaskExtension.StoreTask(this, goshujin, storeMode, cancellationToken);
         }
 
-        await Task.WhenAll(releaseTasks).ConfigureAwait(false);
+        try
+        {
+            await Task.WhenAll(releaseTasks).ConfigureAwait(false);
+        }
+        catch
+        {// The storage files that have already been written can only be found with the metadata, so it is saved even if the operation was canceled.
+            try
+            {
+                StoreContext.Current = default;
+                await this.StoreMetadata(this.GetStorageArray(), concurrentUnload, StoreMode.StoreOnly, default).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {// The first failure is reported.
+                this.Logger.GetWriter(LogLevel.Error)?.Write($"Failed to save the metadata: {ex.Message}");
+            }
+
+            throw;
+        }
 
         // Since storages are modified in the preceding step, persist storages here.
-        goshujin.ClearAll();
         var storages = this.GetStorageArray();
-        foreach (var x in storages)
-        {
-            goshujin.Add(new(x));
-        }
-
-        var storageTaskCount = Math.Min(storages.Length, concurrentUnload);
-        for (var i = 0; i < storageTaskCount; i++)
-        {
-            releaseTasks[i] = StoreTaskExtension.StoreTask(this, goshujin, storeMode, cancellationToken);
-        }
-
-        await Task.WhenAll(releaseTasks).ConfigureAwait(false);
-
-        if (this.Journal is { } journal)
-        {// Journal
-            var result = await journal.StoreData(StoreMode.StoreOnly, cancellationToken).ConfigureAwait(false);
-            if (result.IsFailure())
-            {
-                throw new IOException($"Failed to store the journal: {result}.");
-            }
-        }
+        await this.StoreMetadata(storages, concurrentUnload, storeMode, cancellationToken).ConfigureAwait(false);
 
         if (this.IsPrepared)
         {// Otherwise, the supplement may not have been loaded.
             // The marker of a clean shutdown is omitted if some changes exist only in the journal (e.g. a crystal or the storage file could not be read), so that they are restored at the next startup.
-            var isClean = (this.preparationCompleted || !this.RequiresReplay) &&
+            var isClean = (this.preparationCompleted || !this.RequiresReplay) && !this.HasIncompleteReplay &&
                 !Array.Exists(storages, x => x.StorageMap.UnsavedPosition != 0);
             await this.journalLimiter.StoreSupplement(terminate && isClean, cancellationToken).ConfigureAwait(false);
         }
@@ -1658,6 +1833,35 @@ public partial class CrystalControl
         await Task.WhenAll(tasks).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Saves the metadata of the storages, and the journal.
+    /// </summary>
+    private async Task StoreMetadata(IStorage[] storages, int numberOfTasks, StoreMode storeMode, CancellationToken cancellationToken)
+    {
+        var goshujin = new ReleaseTask.GoshujinClass();
+        foreach (var x in storages)
+        {
+            goshujin.Add(new(x));
+        }
+
+        var tasks = new Task[Math.Min(storages.Length, numberOfTasks)];
+        for (var i = 0; i < tasks.Length; i++)
+        {
+            tasks[i] = StoreTaskExtension.StoreTask(this, goshujin, storeMode, cancellationToken);
+        }
+
+        await Task.WhenAll(tasks).ConfigureAwait(false);
+
+        if (this.Journal is { } journal)
+        {// Journal
+            var result = await journal.StoreData(StoreMode.StoreOnly, cancellationToken).ConfigureAwait(false);
+            if (result.IsFailure())
+            {
+                throw new IOException($"Failed to store the journal: {result}.");
+            }
+        }
+    }
+
     #endregion
 
     private async Task<CrystalResult> LoadAllCrystalsCore(bool useQuery)
@@ -1680,6 +1884,54 @@ public partial class CrystalControl
         using (this.lockObject.EnterScope())
         {
             return this.configurationToStorage.Values.ToArray();
+        }
+    }
+
+    /// <summary>
+    /// Applies a part of the journal to the crystals that were loaded at the same time. If a file cannot be read, the replay is interrupted, and continued later.
+    /// </summary>
+    private sealed class JournalReplay(Dictionary<uint, ReplayTarget> targets, ulong startPosition, ulong endPosition)
+    {
+        public Dictionary<uint, ReplayTarget> Targets { get; } = targets;
+
+        public ulong StartPosition { get; } = startPosition;
+
+        public ulong EndPosition { get; } = endPosition;
+
+        /// <summary>
+        /// Gets or sets the position of the next record.
+        /// </summary>
+        public ulong Position { get; set; } = startPosition;
+
+        public bool HasLostRecords { get; set; }
+
+        public bool Contains(ICrystalInternal crystal)
+        {
+            foreach (var x in this.Targets.Values)
+            {
+                if (x.Crystal == crystal)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public void Interrupt(CrystalResult result)
+        {
+            foreach (var x in this.Targets.Values)
+            {
+                x.Crystal.ReplayResult = result;
+            }
+        }
+
+        public void Remove(uint plane)
+        {
+            if (this.Targets.Remove(plane, out var target))
+            {
+                target.Crystal.ReplayResult = CrystalResult.Aborted;
+            }
         }
     }
 
@@ -1712,10 +1964,21 @@ public partial class CrystalControl
 
         public bool IsRestored { get; private set; }
 
+        /// <summary>
+        /// Gets a value indicating whether some of the necessary records have been lost.
+        /// </summary>
+        public bool HasLostRecords { get; private set; }
+
+        /// <summary>
+        /// Gets a value indicating whether some changes cannot be applied to the data, because they have been lost, or depend on lost ones.
+        /// </summary>
+        public bool IsIncomplete => this.isMetadataOnly || this.isStopped;
+
         private readonly IStructuralObject data;
         private readonly StorageMap? storageMap;
         private ulong leadingPosition;
         private bool isMetadataOnly;
+        private bool isStopped;
 
         #endregion
 
@@ -1758,10 +2021,27 @@ public partial class CrystalControl
             return true;
         }
 
+        /// <summary>
+        /// Excludes the changes that may depend on lost records.
+        /// </summary>
+        /// <param name="position">The position after the lost records.</param>
+        /// <returns><see langword="true"/> if this crystal requires them.</returns>
+        public bool SkipLostRecords(ulong position)
+        {
+            if (this.isStopped || this.StartingPosition.CircularCompareTo(position) >= 0)
+            {
+                return false;
+            }
+
+            this.HasLostRecords = true;
+            this.isStopped = !this.TryStartFrom(position);
+            return true;
+        }
+
         public bool ProcessJournalRecord(ref TinyhandReader reader, ulong recordPosition)
         {
-            if (recordPosition.CircularCompareTo(this.StartingPosition) < 0)
-            {// Already reflected in the snapshot
+            if (this.isStopped || recordPosition.CircularCompareTo(this.StartingPosition) < 0)
+            {// Not applicable, or already reflected in the snapshot
                 return true;
             }
 
@@ -1786,5 +2066,20 @@ public partial class CrystalControl
 
         public Task<bool> Complete()
             => this.storageMap is null ? Task.FromResult(true) : this.storageMap.CompleteReplay();
+
+        /// <summary>
+        /// Requests the background task to save the data, so that the records before a position are not necessary any more.
+        /// </summary>
+        /// <param name="journalPosition">The journal position.</param>
+        public void RequestSave(ulong journalPosition)
+        {
+            if (this.storageMap is not null)
+            {// The storage objects are saved before the map.
+                List<StorageObject>? unloadedObjects = default;
+                this.storageMap.StorageControl.RequestSave(this.storageMap, journalPosition, ref unloadedObjects);
+            }
+
+            this.Crystal.RequestSave(true);
+        }
     }
 }

@@ -37,8 +37,6 @@ public sealed class ConsoleQueryTest : IDisposable
         var expectedDecision = expected == YesOrNo.Yes ? AbortOrContinue.Continue : AbortOrContinue.Abort;
         Console.SetIn(new StringReader(input));
         Assert.Equal(expectedDecision, await query.FailedToLoad(new LocalFileConfiguration("path"), CrystalResult.FileOperationError));
-        Console.SetIn(new StringReader(input));
-        Assert.Equal(expectedDecision, await query.InconsistentJournal("path"));
     }
 
     [Fact]
@@ -48,18 +46,6 @@ public sealed class ConsoleQueryTest : IDisposable
         Assert.Equal(YesOrNo.Yes, await GetQuery().LoadBackup("path"));
         Console.SetIn(new StringReader(new string('y', 100_000)));
         Assert.Equal(YesOrNo.Invalid, await GetQuery().LoadBackup("path"));
-    }
-
-    [Fact]
-    public async Task OnlyConsentIsRemembered()
-    {
-        var query = GetQuery();
-        Console.SetIn(new StringReader("n\ny\nn"));
-        Assert.Equal(AbortOrContinue.Abort, await query.InconsistentJournal("a"));
-        Assert.Equal(AbortOrContinue.Continue, await query.InconsistentJournal("a"));
-        Assert.Equal(AbortOrContinue.Continue, await query.InconsistentJournal("b")); // Not asked
-        Assert.Equal(YesOrNo.No, await query.LoadBackup("a")); // Another question
-        Assert.Equal(AbortOrContinue.Continue, await query.NoSupplementFile()); // Not asked
     }
 
     [Theory]

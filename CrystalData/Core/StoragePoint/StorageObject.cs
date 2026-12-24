@@ -113,6 +113,13 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
 
     internal bool HasData => this.data is not null;
 
+    internal bool IsReplayed => this.storageMap.IsReplayed;
+
+    /// <summary>
+    /// Gets a value indicating whether the object is in one of the lists of <see cref="StorageControl"/>, which contain the objects to be saved and released.
+    /// </summary>
+    internal bool IsLinked => this.onMemoryNext is not null;
+
     /// <summary>
     /// Gets a value indicating whether the data could not be released, and some of its collections may reject new writers until the release is completed.
     /// </summary>
@@ -702,11 +709,82 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
     #region IStructuralObject
 
     /// <summary>
+    /// Saves the data for its storage point, which is called by a user, or because the parent is being saved.
+    /// </summary>
+    /// <param name="storeMode">The persistence and release mode.</param>
+    /// <returns>Whether the data was saved, and released if requested. It is also <see langword="true"/> if the data is saved separately from its parent.</returns>
+    internal Task<bool> StorePointData(StoreMode storeMode)
+    {
+        if (StoreContext.Current is { } context)
+        {
+            if (context.IncludesStorageObjects && this.IsLinked && this.IsRestorable)
+            {// StorageControl saves and releases it, so the parent does not have to wait if it is locked.
+                return Task.FromResult(true);
+            }
+            else if (context.IsBackground && storeMode == StoreMode.StoreOnly)
+            {
+                return this.StoreInBackground();
+            }
+        }
+
+        return this.StoreData(storeMode);
+    }
+
+    /// <summary>
+    /// Saves the data unless it is locked.
+    /// </summary>
+    /// <param name="completeRelease">Whether to complete the release if it was suspended.</param>
+    /// <param name="timeout">The maximum time to wait for the lock.</param>
+    /// <param name="cancellationToken">A token to end the wait.</param>
+    /// <returns>
+    /// <see cref="CrystalResult.Success"/>, <see cref="CrystalResult.NotStarted"/> if the object is locked, or <see cref="CrystalResult.DataIsLocked"/> if the data or its children could not be saved or released.
+    /// </returns>
+    internal async Task<CrystalResult> TryStoreData(bool completeRelease, TimeSpan timeout = default, CancellationToken cancellationToken = default)
+    {
+        if (!this.TryEnter() &&
+            (timeout <= TimeSpan.Zero || !await this.EnterAsync(timeout, cancellationToken).ConfigureAwait(false)))
+        {
+            return CrystalResult.NotStarted;
+        }
+
+        try
+        {
+            var storeMode = completeRelease && this.isReleaseSuspended ? StoreMode.TryRelease : StoreMode.StoreOnly;
+            return await this.StoreDataLocked(storeMode, true).ConfigureAwait(false) ? CrystalResult.Success : CrystalResult.DataIsLocked;
+        }
+        finally
+        {
+            this.Exit();
+        }
+    }
+
+    /// <summary>
+    /// Saves the data with its parent in the background. If it is locked, it is saved separately after the lock has been released.<br/>
+    /// If it was moved from the parent, and has not been saved since then, the parent must not be saved without it.
+    /// </summary>
+    private async Task<bool> StoreInBackground()
+    {
+        var result = await this.TryStoreData(false).ConfigureAwait(false);
+        if (result == CrystalResult.NotStarted)
+        {
+            if (this.IsEnabled)
+            {// The changes of locked data may not have been detected.
+                this.storageControl.AddToSaveQueue(this);
+            }
+
+            return this.IsRestorable;
+        }
+
+        return result.IsSuccess();
+    }
+
+    /// <summary>
     /// Saves the data and its children, and releases the data if requested.
     /// </summary>
     /// <param name="storeMode">The persistence and release mode.</param>
     /// <param name="keepWritable">Whether the data continues to accept new writers if it cannot be released now.</param>
     /// <returns>Whether the data was saved, and released if requested.</returns>
+    /// <exception cref="OperationCanceledException">The operation was canceled while waiting for the lock.</exception>
     internal async Task<bool> StoreData(StoreMode storeMode, bool keepWritable = false)
     {
         if (storeMode == StoreMode.TryRelease)
@@ -719,7 +797,11 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
         else
         {
             // await this.EnterAsync().ConfigureAwait(false);
-            await this.EnterAsync().ConfigureAwait(false);
+            var cancellationToken = storeMode == StoreMode.StoreOnly && StoreContext.Current is { } context ? context.CancellationToken : default; // After a canceled release, some collections would not accept new writers.
+            if (!await this.EnterAsync(cancellationToken).ConfigureAwait(false))
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
         }
 
         try
@@ -739,6 +821,11 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
         {// A node without data can still be linked (e.g. TryGet() moved it to recent during a release), so it is unlinked to finish ReleaseObjects().
             this.ReleaseAfterStore(storeMode);
             return true;
+        }
+
+        if (!this.IsReplayed)
+        {// The remaining records in the journal would be regarded as already reflected in the new file.
+            return false;
         }
 
         if (!this.IsEnabled)
@@ -1011,10 +1098,21 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
     /// <summary>
     /// Restores the data from the storage file and the journal if the file was not available during the replay.
     /// </summary>
+    /// <param name="waitForLock">Whether to wait if the object is locked. A user who has locked the object also restores the data.</param>
     /// <returns><see langword="true"/> if the changes in the journal are reflected in the data.</returns>
-    internal async Task<bool> CompleteReplay()
+    internal async Task<bool> CompleteReplay(bool waitForLock)
     {
-        using (await this.EnterScopeAsync().ConfigureAwait(false))
+        if (!this.TryEnter())
+        {
+            if (!waitForLock)
+            {
+                return false;
+            }
+
+            await this.EnterAsync().ConfigureAwait(false);
+        }
+
+        try
         {
             if (this.data is not null || this.IsDeleted)
             {// Already applied
@@ -1033,6 +1131,10 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
             }
 
             return this.data is not null;
+        }
+        finally
+        {
+            this.Exit();
         }
     }
 
@@ -1072,11 +1174,12 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
         }
 
         var storage = this.storageMap.Storage;
-        var isLost = false;
+        var numberOfLostFiles = 0; // The lost files are removed after the journal has been read. Otherwise, the next attempt would use the older data without the changes.
+        var storageId = this.storageId0;
         CrystalMemoryOwnerResult result = default;
-        while (this.storageId0.IsValid)
+        while (storageId.IsValid)
         {
-            result = await storage.GetObjectAsync(this.storageId0.FileId, this.storageId0.Hash).ConfigureAwait(false);
+            result = await storage.GetObjectAsync(storageId.FileId, storageId.Hash).ConfigureAwait(false);
             if (result.IsSuccess)
             {
                 break;
@@ -1086,13 +1189,25 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
                 throw new IOException($"Failed to load storage point {this.pointId}: {result.Result}.");
             }
 
-            isLost = true;
-            this.storageControl.RemoveLatestStorage(this);
+            numberOfLostFiles++;
+            storageId = numberOfLostFiles switch
+            {
+                1 => this.storageId1,
+                2 => this.storageId2,
+                _ => default,
+            };
+        }
+
+        var isLost = numberOfLostFiles > 0;
+        if (isLost)
+        {// The latest data may be in a file that is not listed in the metadata.
+            await storage.KeepUnlistedFiles().ConfigureAwait(false);
         }
 
         var isUnsaved = isLost || this.UnsavedPosition != 0; // The storage file does not reflect the latest changes.
         if (result.IsFailure)
         {
+            this.RemoveLatestFiles(numberOfLostFiles);
             this.unsavedPosition = 0;
             this.LogStorageState(CrystalDataHashed.StorageControl.StorageNotReconstructed, LogLevel.Error, typeof(TData));
             return;
@@ -1113,6 +1228,7 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
 
             if (data is null)
             {
+                this.RemoveLatestFiles(numberOfLostFiles);
                 this.LogStorageState(CrystalDataHashed.StorageControl.StorageNotReconstructed, LogLevel.Error, typeof(TData));
                 return;
             }
@@ -1120,13 +1236,20 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
             if (isUnsaved)
             {// Since the storage was lost, attempt to reconstruct it using the existing data and the journal.
                 TData? restoredData = default;
-                var journalPosition = isLost ? this.storageId0.JournalPosition : this.GetReplayPosition(this.UnsavedPosition);
+                var journalPosition = isLost ? storageId.JournalPosition : this.GetReplayPosition(this.UnsavedPosition);
                 if (this.storageMap.Journal is { } journal)
                 {
                     var plane = this.storageMap.CrystalObject is { } crystalObject ? crystalObject.Plane : 0;
-                    restoredData = await journal.RestoreData(journalPosition, 0ul, data, this.TypeIdentifier, plane, this.PointId).ConfigureAwait(false) as TData;
+                    var restoreResult = await journal.TryRestoreData(journalPosition, 0ul, data, this.TypeIdentifier, plane, this.PointId).ConfigureAwait(false);
+                    if (restoreResult.Result.IsUnreadable())
+                    {// The latest data can be restored later.
+                        throw new IOException($"Failed to restore storage point {this.pointId} from the journal: {restoreResult.Result}.");
+                    }
+
+                    restoredData = restoreResult.Data as TData;
                 }
 
+                this.RemoveLatestFiles(numberOfLostFiles);
                 if (restoredData is not null)
                 {// Successfully restored
                     data = restoredData;
@@ -1150,6 +1273,14 @@ public sealed partial class StorageObject : SemaphoreLock, IStructuralObject, IS
         finally
         {
             result.Return();
+        }
+    }
+
+    private void RemoveLatestFiles(int count)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            this.storageControl.RemoveLatestStorage(this);
         }
     }
 

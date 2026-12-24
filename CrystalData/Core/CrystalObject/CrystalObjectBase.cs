@@ -61,6 +61,26 @@ internal abstract partial class CrystalObjectBase
     /// </summary>
     public bool IsUnmanaged { get; set; }
 
+    /// <summary>
+    /// Gets or sets a value indicating whether the loaded data includes the changes in the journal after an unclean shutdown. Otherwise, the data must not be used or saved.<br/>
+    /// <see cref="CrystalResult.Success"/>: the data is up-to-date. <see cref="CrystalResult.NotStarted"/>: the journal has not been applied. Others: the reason why the journal cannot be read.
+    /// </summary>
+    public CrystalResult ReplayResult
+    {
+        get => this.replayResult;
+        set => this.replayResult = value;
+    }
+
+    private volatile CrystalResult replayResult;
+
+    /// <summary>
+    /// Gets or sets the function that is called if the latest data has been lost, and cannot be restored completely. It is called before the remaining or new data is used.
+    /// </summary>
+    public Func<Task>? DataLossHandler { get; set; }
+
+    public Task ReportDataLoss()
+        => this.DataLossHandler?.Invoke() ?? Task.CompletedTask;
+
     [Link(Unique = true, Type = ChainType.Unordered, AutoLink = false, GenerateValue = true)]
     public uint Plane { get; set; }
 

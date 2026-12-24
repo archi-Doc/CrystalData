@@ -4,32 +4,11 @@ namespace CrystalData.UserInterface;
 
 internal class CrystalDataQueryDefault : ICrystalDataQuery
 {
-    private Dictionary<ulong, YesOrNo> yesOrNoCache = new();
-
-    async Task<AbortOrContinue> ICrystalDataQuery.NoSupplementFile()
-    {
-        return AbortOrContinue.Continue;
-
-        // var response = await this.RequestYesOrNo(CrystalDataHashed.CrystalDataQueryDefault.NoSupplementFile).ConfigureAwait(false);
-        // return response.ToAbortOrContinue();
-    }
-
-    async Task<AbortOrContinue> ICrystalDataQuery.InconsistentJournal(string path)
-    {// yes/no/all
-        var hash = CrystalDataHashed.CrystalDataQueryDefault.InconsistentJournal;
-        if (this.yesOrNoCache.TryGetValue(hash, out var response))
-        {
-            return response.ToAbortOrContinue();
-        }
-
-        response = await this.RequestYesOrNo(CrystalDataHashed.CrystalDataQueryDefault.InconsistentJournal, path).ConfigureAwait(false);
-        if (response == YesOrNo.Yes)
-        {
-            this.yesOrNoCache[hash] = response;
-        }
-
-        return response.ToAbortOrContinue();
-    }
+    // async Task<AbortOrContinue> ICrystalDataQuery.NoSupplementFile()
+    // {
+    //     var response = await this.RequestYesOrNo(CrystalDataHashed.CrystalDataQueryDefault.NoSupplementFile).ConfigureAwait(false);
+    //     return response.ToAbortOrContinue();
+    // }
 
     async Task<AbortOrContinue> ICrystalDataQuery.FailedToLoad(FileConfiguration configuration, CrystalResult result)
     {

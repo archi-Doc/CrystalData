@@ -18,6 +18,7 @@ internal sealed class RecoveryScope : IAsyncDisposable
     private const BindingFlags PrivateFlags = BindingFlags.Instance | BindingFlags.NonPublic;
 
     private readonly string directory = Directory.CreateTempSubdirectory("CrystalData-Recovery-").FullName;
+    private readonly HashSet<string> copies = new();
     private CrystalControl? control;
 
     public bool HasJournal { get; init; } = true;
@@ -66,6 +67,11 @@ internal sealed class RecoveryScope : IAsyncDisposable
     /// Gets the control of the current session, even if the start has failed.
     /// </summary>
     public CrystalControl Control => this.control!;
+
+    /// <summary>
+    /// Gets a value indicating whether there is a session that has not been terminated.
+    /// </summary>
+    public bool HasStarted => this.control is not null;
 
     public CrystalOptions Options { get; init; } = new();
 
@@ -176,6 +182,28 @@ internal sealed class RecoveryScope : IAsyncDisposable
     }
 
     /// <summary>
+    /// Copies the files of the current session.
+    /// </summary>
+    /// <param name="name">The name of the copy.</param>
+    /// <returns>A task that represents the asynchronous operation.</returns>
+    public async Task CopyTo(string name)
+    {
+        await this.WaitForFiler();
+        CopyDirectory(this.directory, this.GetCopy(name));
+    }
+
+    /// <summary>
+    /// Replaces the files with a copy after the session has been terminated.
+    /// </summary>
+    /// <param name="name">The name of the copy.</param>
+    public void RestoreFrom(string name)
+    {
+        Assert.Null(this.control);
+        Directory.Delete(this.directory, true);
+        Directory.Move(this.GetCopy(name), this.directory);
+    }
+
+    /// <summary>
     /// Limits the size of the journal immediately, as the background task does every second.
     /// </summary>
     /// <returns>A task that represents the asynchronous operation.</returns>
@@ -186,6 +214,43 @@ internal sealed class RecoveryScope : IAsyncDisposable
         {// After an unclean shutdown, each call reads a part of the journal.
             limiter.GetType().GetField("nextTime", PrivateFlags)!.SetValue(limiter, 0);
             await (Task)limiter.GetType().GetMethod("Process")!.Invoke(limiter, null)!;
+        }
+    }
+
+    /// <summary>
+    /// Changes the write time of all files, as if the previous session had ended long ago.
+    /// </summary>
+    public void AgeFiles()
+    {
+        var time = DateTime.UtcNow - TimeSpan.FromDays(100);
+        foreach (var x in Directory.GetFiles(this.directory, "*", SearchOption.AllDirectories))
+        {
+            File.SetLastWriteTimeUtc(x, time);
+        }
+    }
+
+    /// <summary>
+    /// Deletes the files left by the previous session immediately, as the background task does step by step.
+    /// </summary>
+    /// <param name="duration">The maximum duration of a step, or <see langword="null"/> for no limit. In this case, the method also waits for the deletions, so other files must not be written all the time.</param>
+    /// <returns>A task that represents the asynchronous operation.</returns>
+    public async Task CleanStorages(TimeSpan? duration = null)
+    {
+        var method = typeof(CrystalControl).GetMethod("CleanStorages", PrivateFlags)!;
+        for (var i = 0; i < 3; i++)
+        {// The background task may process a storage at the same time.
+            while (this.IsCleaning())
+            {
+                await (Task)method.Invoke(this.control, [duration ?? TimeSpan.MaxValue])!;
+                i = 0;
+            }
+
+            await Task.Delay(5, TestContext.Current.CancellationToken);
+        }
+
+        if (duration is null)
+        {
+            await this.WaitForFiler();
         }
     }
 
@@ -233,6 +298,10 @@ internal sealed class RecoveryScope : IAsyncDisposable
         finally
         {
             TestHelper.TryDeleteDirectory(this.directory);
+            foreach (var x in this.copies)
+            {
+                TestHelper.TryDeleteDirectory(x);
+            }
         }
     }
 
@@ -248,6 +317,20 @@ internal sealed class RecoveryScope : IAsyncDisposable
         {
             CopyDirectory(x, Path.Combine(destination, Path.GetFileName(x)));
         }
+    }
+
+    private bool IsCleaning()
+    {
+        var queue = (System.Collections.ICollection)typeof(CrystalControl).GetField("storagesToClean", PrivateFlags)!.GetValue(this.control)!;
+        var storages = (System.Collections.IDictionary)typeof(CrystalControl).GetField("configurationToStorage", PrivateFlags)!.GetValue(this.control)!;
+        return queue.Count > 0 || storages.Values.Cast<object>().Any(x => x.GetType().GetField("cleaner", PrivateFlags)!.GetValue(x) is not null);
+    }
+
+    private string GetCopy(string name)
+    {
+        var copy = $"{this.directory}-{name}";
+        this.copies.Add(copy);
+        return copy;
     }
 
     private sealed record TestJournalConfiguration : SimpleJournalConfiguration

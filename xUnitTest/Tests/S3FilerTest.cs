@@ -202,6 +202,61 @@ public sealed class S3FilerTest : IClassFixture<S3TestServer>, IAsyncDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FilesLeftByACrashAreDeletedUnlessTheMetadataIsLost(bool isLost)
+    {
+        var data = await this.Start(1);
+        await Modify(data.PointA, 10);
+        await Modify(data.PointB, 10);
+        await this.control!.Store(TestContext.Current.CancellationToken);
+        for (var i = 1; i <= 3; i++)
+        {// The files are written, but not recorded.
+            await Modify(data.PointA, 10 + i);
+            Assert.True(await data.PointA.StoreData(StoreMode.StoreOnly));
+        }
+
+        await this.control.ResolveFiler(new S3DirectoryConfiguration(Bucket, string.Empty)).RawFiler.FlushAsync(false);
+        var copy = this.server.Copy(Bucket);
+        Assert.True(await this.control.Root.WaitForTerminationAsync(TimeSpan.FromSeconds(10), cancellationToken: TestContext.Current.CancellationToken));
+        foreach (var x in copy.Keys.Where(x => isLost && (x.StartsWith("storage/Map") || x.StartsWith("storage/Simple"))).ToArray())
+        {
+            copy.Remove(x);
+        }
+
+        this.server.Restore(Bucket, copy);
+        Assert.Equal(5, GetFiles().Length);
+        this.server.PageSize = 1; // The files are listed in several steps.
+
+        data = await this.Start(1);
+        if (isLost)
+        {
+            Assert.Contains("storage/KeepUnlistedFiles.txt", this.server.GetKeys(Bucket));
+            Assert.Null(await data.PointA.TryGet());
+            await Task.Delay(3_000, TestContext.Current.CancellationToken);
+            Assert.Equal(5, GetFiles().Length);
+        }
+        else
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            while (GetFiles().Length != 2)
+            {
+                await Task.Delay(20, timeout.Token);
+            }
+
+            Assert.DoesNotContain("storage/KeepUnlistedFiles.txt", this.server.GetKeys(Bucket));
+            await this.control.StoreAndRelease(TestContext.Current.CancellationToken);
+            data = this.control.GetCrystal<RecoveryPoints>().Data;
+            Assert.Equal(10, (await data.PointA.TryGet())?.First);
+            Assert.Equal(10, (await data.PointB.TryGet())?.First);
+        }
+
+        string[] GetFiles()
+            => this.server.GetKeys(Bucket).Where(x => x.StartsWith("storage/") && x.Length == "storage/00/000000".Length).ToArray();
+    }
+
+    [Theory]
     [InlineData("data/", 0)]
     [InlineData("data/", 1)]
     [InlineData("storage/", 1)]

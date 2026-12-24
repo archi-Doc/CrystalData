@@ -10,6 +10,7 @@ public partial class CrystalControl
     {
         private const int IntervalInMilliseconds = 100;
         private const int SaveBatchSize = 32;
+        private static readonly TimeSpan CleaningTime = TimeSpan.FromMilliseconds(50); // Per second
 
         private readonly CrystalControl crystalControl;
         private readonly StorageControl storageControl;
@@ -27,6 +28,7 @@ public partial class CrystalControl
         {
             var crystalControl = core.crystalControl;
             var storageControl = core.storageControl;
+            StoreContext.Current = new() { IsBackground = true, CancellationToken = core.CancellationToken, };
 
             while (core.CanContinue)
             {
@@ -52,6 +54,7 @@ public partial class CrystalControl
                     }
 
                     await crystalControl.journalLimiter.Process().ConfigureAwait(false);
+                    await crystalControl.CleanStorages(CleaningTime).ConfigureAwait(false);
                 }
 
                 if (delayFlag)

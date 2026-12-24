@@ -29,11 +29,6 @@ public partial record class CrystalOptions
     public const int DefaultMemoryUsageLimit = 1024 * 1024 * 500; // 500MB
 
     /// <summary>
-    /// Gets the default of <see cref="SaveInterval"/>: 1 hour.
-    /// </summary>
-    public static readonly TimeSpan DefaultSaveInterval = TimeSpan.FromHours(1);
-
-    /// <summary>
     /// Gets the default of <see cref="SaveDelay"/>: 1 minute.
     /// </summary>
     public static readonly TimeSpan DefaultSaveDelay = TimeSpan.FromMinutes(1);
@@ -86,7 +81,7 @@ public partial record class CrystalOptions
     /// </summary>
     /// <remarks>
     /// After this time, the data is saved and released by force, and changes that a writer commits later are lost.
-    /// For locked storage points, the methods always wait until the scopes are disposed.
+    /// For locked storage points, the methods wait until the scopes are disposed, or the operation is canceled.
     /// </remarks>
     public TimeSpan TimeoutUntilForcedRelease { get; init; }
 
@@ -98,11 +93,6 @@ public partial record class CrystalOptions
     /// Without a journal, a crash can lose the changes of this time.
     /// </remarks>
     public TimeSpan SaveDelay { get; init; } = DefaultSaveDelay;
-
-    /// <summary>
-    /// Gets the value of <see cref="StorageControl.SaveInterval"/>. <b>It has no effect on the saves.</b> Use <see cref="CrystalConfiguration.SaveInterval"/> instead.
-    /// </summary>
-    public TimeSpan SaveInterval { get; init; } = DefaultSaveInterval;
 
     /// <summary>
     /// Gets the format of crystals whose <see cref="CrystalConfiguration.SaveFormat"/> is <see cref="SaveFormat.Default"/>. The default is <see cref="SaveFormat.Binary"/>.

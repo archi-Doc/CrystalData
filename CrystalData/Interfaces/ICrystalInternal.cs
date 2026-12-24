@@ -25,6 +25,17 @@ internal interface ICrystalInternal : ICrystal
     /// </summary>
     bool IsMetadata { get; }
 
+    /// <summary>
+    /// Gets or sets a value indicating whether the loaded data includes the changes in the journal after an unclean shutdown, see <see cref="CrystalObjectBase.ReplayResult"/>.
+    /// </summary>
+    CrystalResult ReplayResult { get; set; }
+
+    /// <summary>
+    /// Reports that the latest data has been lost, and could not be restored completely, see <see cref="CrystalObjectBase.DataLossHandler"/>.
+    /// </summary>
+    /// <returns>A task that represents the operation.</returns>
+    Task ReportDataLoss();
+
     void SetStorage(IStorage storage);
 
     /// <summary>
@@ -32,4 +43,10 @@ internal interface ICrystalInternal : ICrystal
     /// </summary>
     /// <param name="isRequired">Whether to write a new snapshot even if the data has not been changed.</param>
     void RequestSave(bool isRequired = false);
+
+    /// <summary>
+    /// Makes the data inaccessible if the journal could not be applied to it, or to the metadata of its storage. The next attempt to load the crystal continues the replay.
+    /// </summary>
+    /// <returns>A task that represents the operation.</returns>
+    Task SuspendLoading();
 }

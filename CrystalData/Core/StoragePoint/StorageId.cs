@@ -15,11 +15,6 @@ public readonly partial struct StorageId : IEquatable<StorageId>, IComparable<St
     // StorageId: JournalPosition 8 bytes, File id 8 bytes, Hash 8 bytes
 
     /// <summary>
-    /// A file extension for storage files. It is not used at present.
-    /// </summary>
-    public const string Extension = "storage";
-
-    /// <summary>
     /// The length of the binary form in bytes.
     /// </summary>
     public const int Length = 24; // 8 + 8 + 8
@@ -28,11 +23,6 @@ public readonly partial struct StorageId : IEquatable<StorageId>, IComparable<St
     /// An invalid identifier. It is used if the data has not been saved.
     /// </summary>
     public static readonly StorageId Invalid = default;
-
-    /// <summary>
-    /// A valid identifier without a file. It is not used at present.
-    /// </summary>
-    public static readonly StorageId Empty = new(1, 0, 0);
 
     /// <summary>
     /// The length of the text form in characters.
