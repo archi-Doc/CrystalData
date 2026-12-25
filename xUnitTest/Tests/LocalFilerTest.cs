@@ -1,10 +1,12 @@
 // Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
+using System.IO.Pipes;
 using Arc.Collections;
 using Arc.Threading;
 using CrystalData;
 using CrystalData.Filer;
 using CrystalData.Results;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace xUnitTest.CrystalDataTest;
@@ -83,6 +85,70 @@ public sealed class LocalFilerTest : IAsyncDisposable
         Assert.Empty(Directory.GetFileSystemEntries(this.directory));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PreparedDirectoryThatDisappearsIsNotCreatedAgain(bool isBlocked)
+    {
+        await using var scope = new RecoveryScope { HasJournal = false, HasStorage = false, };
+        var control = await scope.Start(_ => { });
+        Assert.NotNull((await control.ResolveAndPrepareAndCheckSingleFiler<RecoveryData>(new LocalDirectoryConfiguration("prepared"))).Filer);
+        var filer = control.ResolveFiler(new LocalDirectoryConfiguration("prepared")).RawFiler;
+        var directory = Path.Combine(scope.RootDirectory, "prepared");
+        Assert.True(Directory.Exists(directory));
+        Assert.Equal(CrystalResult.Success, await filer.WriteAsync("prepared/a/file", 0, Create(1, 2, 3))); // Directories in a prepared directory are created.
+
+        // The directory is not available (e.g. a removable disk or a network share that is disconnected).
+        Directory.Move(directory, directory + "-moved");
+        if (isBlocked)
+        {
+            await File.WriteAllTextAsync(directory, "Blocks the directory", TestContext.Current.CancellationToken);
+        }
+
+        Assert.Equal(CrystalResult.FileOperationError, await filer.WriteAsync("prepared/a/file", 0, Create(4)));
+        Assert.Equal(CrystalResult.FileOperationError, await filer.WriteAsync("prepared/file", 0, Create(4)));
+        Assert.Equal(CrystalResult.FileOperationError, (await filer.ReadAsync("prepared/a/file", 0, -1)).Result); // Not NotFound: the file may exist.
+        Assert.Equal(CrystalResult.FileOperationError, (await filer.ReadAsync("prepared/missing", 0, -1)).Result);
+        Assert.Equal(CrystalResult.FileOperationError, await filer.DeleteAsync("prepared/a/file"));
+        Assert.Equal(CrystalResult.FileOperationError, (await filer.TryListAsync("prepared/")).Result);
+        Assert.Equal(CrystalResult.FileOperationError, (await filer.TryListAsync("prepared/a/")).Result);
+        Assert.Empty(await filer.ListAsync("prepared/a/"));
+        Assert.Equal(CrystalResult.FileOperationError, await filer.DeleteDirectoryAsync("prepared/a/", true));
+        if (isBlocked)
+        {
+            File.Delete(directory);
+        }
+
+        Assert.False(Directory.Exists(directory));
+
+        // The directory returns.
+        Directory.Move(directory + "-moved", directory);
+        var result = await filer.ReadAsync("prepared/a/file", 0, -1);
+        Assert.Equal([1, 2, 3], result.Data.Span.ToArray());
+        result.Return();
+        Assert.Equal(CrystalResult.NotFound, (await filer.ReadAsync("prepared/missing", 0, -1)).Result);
+        Assert.Equal(CrystalResult.NotFound, (await filer.ReadAsync("prepared/b/missing", 0, -1)).Result);
+        Assert.Single(await filer.ListAsync("prepared/a/"));
+        Assert.Empty(await filer.ListAsync("prepared/b/"));
+        Assert.Equal(CrystalResult.Success, await filer.DeleteAsync("prepared/b/missing"));
+        Assert.Equal(CrystalResult.Success, await filer.WriteAsync("prepared/b/file", 0, Create(4)));
+
+        // A directory that is deleted with the filer is created again by a write.
+        Assert.NotNull((await control.ResolveAndPrepareAndCheckSingleFiler<RecoveryData>(new LocalDirectoryConfiguration("prepared2"))).Filer);
+        Assert.Equal(CrystalResult.Success, await filer.DeleteDirectoryAsync("prepared/", true));
+        Assert.False(Directory.Exists(directory));
+        Directory.Delete(directory + "2");
+        Assert.Equal(CrystalResult.FileOperationError, await filer.WriteAsync("prepared2/file", 0, Create(4))); // Another directory
+        Assert.Equal(CrystalResult.NotFound, (await filer.ReadAsync("prepared/a/file", 0, -1)).Result);
+        Assert.Equal(CrystalResult.Success, await filer.WriteAsync("prepared/a/file", 0, Create(5)));
+        Assert.True(File.Exists(Path.Combine(directory, "a", "file")));
+        Assert.NotNull((await control.ResolveAndPrepareAndCheckSingleFiler<RecoveryData>(new LocalDirectoryConfiguration("prepared"))).Filer);
+        control.DeleteDirectory(new LocalDirectoryConfiguration("prepared"));
+        Assert.False(Directory.Exists(directory));
+        Assert.Equal(CrystalResult.Success, await filer.WriteAsync("prepared/a/file", 0, Create(6)));
+        Assert.True(File.Exists(Path.Combine(directory, "a", "file")));
+    }
+
     [Fact]
     public async Task FailuresAreReported()
     {
@@ -103,6 +169,82 @@ public sealed class LocalFilerTest : IAsyncDisposable
         Assert.Equal(expected, await this.Filer.DeleteDirectoryAsync(path, false));
         Assert.Equal(expected, await this.Filer.DeleteDirectoryAsync(path, true));
         Assert.Equal("file", await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("/")]
+    [InlineData("/a/..")]
+    [InlineData(null)] // A relative path
+    public async Task PathsAreCombinedWithTheDataDirectory(string? suffix)
+    {// The full path identifies a file in the queue.
+        var dataDirectory = suffix is null ? "Data/a" : this.directory + suffix;
+        var control = new CrystalUnit.Builder()
+            .ConfigureCrystal(context => context.SetCrystalOptions(new CrystalOptions { DataDirectory = dataDirectory, }))
+            .Build().Context.ServiceProvider.GetRequiredService<CrystalControl>();
+        using var filer = new PathFiler(new ExecutionRoot(), control);
+        foreach (var x in (string[])["file", "a/b/file", "a\\b\\file", "./file", "a//file", "a/../b/file", "../file", "a/", "a/file.", string.Empty, this.directory, this.directory + "/a//file",])
+        {
+            Assert.Equal(Path.GetFullPath(Path.Combine(dataDirectory, x)), filer.GetFullPath(x));
+        }
+
+        await ((IFiler)filer).FlushAsync(true);
+    }
+
+    [Fact]
+    public async Task DataIsReleasedAfterTheOperation()
+    {
+        using var owner = BytePool.Default.Rent(3);
+        Assert.Equal(CrystalResult.Success, await this.Filer.WriteAsync(Path.Combine(this.directory, "file"), 0, owner.AsReadOnlyMemory(0, 3)));
+        Assert.Equal(1, owner.ReferenceCount);
+        Assert.Equal(CrystalResult.FileOperationError, await this.Filer.WriteAsync(this.directory, 0, owner.AsReadOnlyMemory(0, 3))); // A directory
+        Assert.Equal(1, owner.ReferenceCount);
+        this.Filer.WriteAndForget(Path.Combine(this.directory, "file"), 0, owner.AsReadOnlyMemory(0, 3));
+        await this.Filer.FlushAsync(false);
+        Assert.Equal(1, owner.ReferenceCount);
+    }
+
+    [Fact]
+    public async Task OperationThatDoesNotReturnIsCanceledWhenTheFilerIsTerminated()
+    {
+        if (!OperatingSystem.IsWindows())
+        {// Other systems cannot cancel a read in progress.
+            return;
+        }
+
+        // A pipe without data behaves like the file of a disk that does not respond.
+        var name = $"CrystalData-{Guid.NewGuid()}";
+        await using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 2, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        await using var pipe2 = new NamedPipeServerStream(name, PipeDirection.InOut, 2, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var read = this.Filer.ReadAsync($@"\\.\pipe\{name}", 0, 1);
+        await Task.WhenAny(pipe.WaitForConnectionAsync(TestContext.Current.CancellationToken), pipe2.WaitForConnectionAsync(TestContext.Current.CancellationToken)).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+
+        // The timeout, and the other operations, do not depend on it.
+        Assert.Equal(CrystalResult.Aborted, (await this.Filer.ReadAsync($@"\\.\pipe\{name}", 0, 1, TimeSpan.FromMilliseconds(20)).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken)).Result);
+        Assert.Equal(CrystalResult.Success, await this.Filer.WriteAsync(Path.Combine(this.directory, "file"), 0, Create(1)).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        Assert.False(read.IsCompleted);
+
+        this.localFiler.RequestTermination();
+        Assert.Equal(CrystalResult.Aborted, (await read.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken)).Result);
+        Assert.True(await this.localFiler.WaitForTerminationAsync(TimeSpan.FromSeconds(30), cancellationToken: TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task WriteThatDoesNotReturnIsCanceledWhenTheFilerIsTerminated()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        // Nobody reads the pipe, so the write does not return.
+        var name = $"CrystalData-{Guid.NewGuid()}";
+        await using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var write = this.Filer.WriteAsync($@"\\.\pipe\{name}", 0, Create(new byte[1_000_000]));
+        await pipe.WaitForConnectionAsync(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        Assert.False(write.IsCompleted);
+        this.localFiler.RequestTermination();
+        Assert.Equal(CrystalResult.Aborted, await write.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -144,6 +286,7 @@ public sealed class LocalFilerTest : IAsyncDisposable
         await File.WriteAllTextAsync(path, "file", TestContext.Current.CancellationToken);
         Assert.Null((await control.ResolveAndPrepareAndCheckSingleFiler<RecoveryData>(new LocalFileConfiguration("single/data.bin/child"))).Filer);
         Assert.Null((await control.ResolveAndPrepareAndCheckSingleFiler<RecoveryData>(new LocalDirectoryConfiguration("single/data.bin"))).Filer);
+        Assert.Null((await control.ResolveAndPrepareAndCheckSingleFiler<RecoveryData>(new LocalFileConfiguration(Path.GetPathRoot(scope.RootDirectory)!))).Filer); // Not a file
         Assert.Equal(AddStorageResult.WriteError, LocalFiler.CheckDirectory(control, "single/data.bin"));
         Assert.Equal(AddStorageResult.Success, LocalFiler.CheckDirectory(control, "single/created"));
         Assert.True(Directory.Exists(Path.Combine(scope.RootDirectory, "single", "created")));
@@ -162,4 +305,16 @@ public sealed class LocalFilerTest : IAsyncDisposable
 
     private static BytePool.RentedReadOnlyMemory Create(params byte[] data)
         => BytePool.RentedReadOnlyMemory.CreateFrom(data);
+
+    private sealed class PathFiler : LocalFiler
+    {
+        public PathFiler(ExecutionRoot root, CrystalControl control)
+            : base(root)
+        {
+            this.CrystalControl = control;
+        }
+
+        public string GetFullPath(string path)
+            => this.GetQueuePath(path);
+    }
 }

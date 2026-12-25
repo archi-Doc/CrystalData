@@ -2,11 +2,11 @@
 
 #pragma warning disable SA1202
 
-using System.Collections.Generic;
 using System.Diagnostics;
-using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using Arc;
+using CrystalData.Filer;
 using CrystalData.Internal;
 using Tinyhand.IO;
 
@@ -20,6 +20,12 @@ public partial class StorageControl : IPersistable
     private const int MinimumDataSize = 256;
     private const int IntervalInMilliseconds = 100;
     private const int LockTimeoutInMilliseconds = 100; // The time that the background task waits for locked objects, once per second.
+    private const int NumberOfTasks = FilerBase.DefaultConcurrentTasks; // The number of objects that are saved at the same time.
+
+    /// <summary>
+    /// The time after which a method called by the background task returns, so that it does not delay the others.
+    /// </summary>
+    internal static readonly TimeSpan ProcessingTime = TimeSpan.FromMilliseconds(300);
 
     /// <summary>
     /// Represents the disabled storage control.
@@ -30,20 +36,29 @@ public partial class StorageControl : IPersistable
 
     /// <summary>
     /// A lock object used for exclusive control for StorageControl, StorageMap, StoragePoint, and StorageObject.<br/>
-    /// To prevent deadlocks, do not call external functions while holding this lock.
+    /// To prevent deadlocks, do not call external functions while holding this lock. The locks of <see cref="Disabled"/>, the storage, the journal, and the crystals can be acquired afterwards, but not before.
     /// </summary>
     private readonly Lock lowestLockObject;
 
     internal Lock LowestLockObject => this.lowestLockObject;
 
+    private readonly Queue<StorageObject> releaseQueue = new(); // Lock:StorageControl The objects whose release has been suspended.
     private StorageMap[] storageMaps;
     private volatile UnitState unitState;
     private long memoryUsage;
-    private StorageObject? onMemoryHead; // head is the most recently used object. head.previous is the least recently used object.
+    private StorageObject? onMemoryHead; // head is the most recently used object. head.previous is the least recently used object. Objects used since then have a flag, see UpdateLink().
     private StorageObject? saveQueueHead;
     private StorageObject? pinnedHead;
+    private int onMemoryCount; // The number of objects in the list of onMemoryHead.
+    private int pinnedCount; // The number of objects in the list of pinnedHead.
     private List<StorageObject>? movedObjects; // The objects that have been moved to a map since BeginStoring(), or null if the data is not being stored.
-    private int releaseFailureTime = -1; // The time (in seconds) of the last failure of ReleaseStorage().
+    private int releaseFailureTime = -1; // The time (in seconds) when ReleaseStorage() failed, or could not release any object.
+    private int numberOfHeldObjects; // Volatile, Lock:StorageControl (write) The number of objects that the journal waits for, see HoldJournal().
+
+    /// <summary>
+    /// Gets a value indicating whether the journal contains records that must not be saved yet, see <see cref="HoldJournal(StorageObject)"/>.
+    /// </summary>
+    internal bool IsJournalHeld => Volatile.Read(ref this.numberOfHeldObjects) > 0;
 
     /// <summary>
     /// Gets the control that this object belongs to.
@@ -65,7 +80,7 @@ public partial class StorageControl : IPersistable
     /// <summary>
     /// Gets the estimated size of the data of all storage points in memory, in bytes. Pinned data is not included.
     /// </summary>
-    /// <remarks>It is the serialized size when the data was loaded, created, or saved, and at least 256 bytes for each storage point. Later changes count after the next save.</remarks>
+    /// <remarks>It is the serialized size when the data was loaded, set, or saved, and at least 256 bytes for each storage point. New default data counts 256 bytes. Later changes count after the next save.</remarks>
     public long MemoryUsage => Interlocked.Read(ref this.memoryUsage);
 
     /// <summary>
@@ -81,7 +96,7 @@ public partial class StorageControl : IPersistable
     }
 
     /// <summary>
-    /// Gets a value indicating whether the limit is exceeded. The least recently used data is then released in the background.
+    /// Gets a value indicating whether the limit is exceeded. Data that has not been used recently is then released in the background.
     /// </summary>
     public bool StorageReleaseRequired => this.MemoryUsage > this.MemoryUsageLimit;
 
@@ -154,9 +169,18 @@ public partial class StorageControl : IPersistable
     internal void SetStorageSize(StorageObject node, int newSize)
     {
         newSize = Math.Max(newSize, MinimumDataSize);
+        if (node.size == newSize && node.IsLinked)
+        {// Not changed
+            return;
+        }
 
         using (this.lowestLockObject.EnterScope())
         {
+            if (!node.IsInMemory)
+            {// Released or deleted in the meantime
+                return;
+            }
+
             if (node.storageMap.IsEnabled &&
                 !node.IsPinned)
             {
@@ -182,7 +206,7 @@ public partial class StorageControl : IPersistable
         }
         else
         {
-            await this.ReleaseObjects(cancellationToken).ConfigureAwait(false);
+            await this.ReleaseObjects(storeMode, cancellationToken).ConfigureAwait(false);
         }
 
         return CrystalResult.Success;
@@ -222,17 +246,15 @@ public partial class StorageControl : IPersistable
     /// <exception cref="IOException">Some objects could not be saved.</exception>
     internal async Task StoreObjects(List<StorageObject> list, CancellationToken cancellationToken)
     {
+        List<StorageObject> lockedObjects = new();
         ExceptionDispatchInfo? exception = default;
-        List<StorageObject>? lockedObjects = default;
-        foreach (var x in list)
+        await ForEach(list.Count, TryStore, cancellationToken).ConfigureAwait(false);
+        foreach (var x in lockedObjects)
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                if (await x.TryStoreData(false).ConfigureAwait(false) == CrystalResult.NotStarted)
-                {
-                    (lockedObjects ??= new()).Add(x);
-                }
+                await x.StoreData(StoreMode.StoreOnly).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -240,62 +262,165 @@ public partial class StorageControl : IPersistable
             }
         }
 
-        if (lockedObjects is not null)
-        {
-            foreach (var x in lockedObjects)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                try
-                {
-                    await x.StoreData(StoreMode.StoreOnly).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    exception ??= ExceptionDispatchInfo.Capture(ex);
-                }
-            }
-        }
-
         exception?.Throw();
-    }
 
-    internal async Task ReleaseObjects(CancellationToken cancellationToken)
-    {
-        var list = this.CreatePinnedList();
-        foreach (var x in list)
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        async ValueTask TryStore(int index)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            await x.StoreData(StoreMode.StoreOnly).ConfigureAwait(false);
-        }
-
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var hasObjects = false;
-            list = this.CreateOnMemoryList();
-            foreach (var x in list)
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (x.IsReplayed)
-                {// Otherwise, the data is kept until the journal can be read.
-                    hasObjects = true;
-                    await x.StoreData(StoreMode.TryRelease).ConfigureAwait(false);
+                if (await list[index].TryStoreData().ConfigureAwait(false) == CrystalResult.NotStarted)
+                {
+                    lock (lockedObjects)
+                    {
+                        lockedObjects.Add(list[index]);
+                    }
                 }
             }
-
-            if (!hasObjects || this.onMemoryHead is null)
-            {// No storage objects to release.
-                return;
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Interlocked.CompareExchange(ref exception, ExceptionDispatchInfo.Capture(ex), null);
             }
-
-            // Since a locked object cannot be released, wait briefly and then attempt to store and release it again.
-            await Task.Delay(IntervalInMilliseconds, cancellationToken).ConfigureAwait(false);
         }
     }
 
     /// <summary>
-    /// Releases the least recently used objects while the memory usage exceeds the limit.<br/>
-    /// After a failure (e.g. the disk is full), the next attempt is made in the next second.
+    /// Saves and releases the objects in memory, and saves the pinned objects. An object that cannot be saved does not prevent the others from being saved.<br/>
+    /// The method waits for locked objects without a limit, and for the writers of collections up to <see cref="CrystalOptions.TimeoutUntilForcedRelease"/>. Data that is loaded in the meantime stays in memory, so that the method ends although other threads continue to read.
+    /// </summary>
+    /// <param name="storeMode"><see cref="StoreMode.ForceRelease"/> not to wait for the writers of collections.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>A task that represents the operation.</returns>
+    /// <exception cref="IOException">Some objects could not be saved. They stay in memory.</exception>
+    internal async Task ReleaseObjects(StoreMode storeMode, CancellationToken cancellationToken)
+    {
+        ExceptionDispatchInfo? exception = default;
+        var isForced = storeMode == StoreMode.ForceRelease;
+        var startTime = Stopwatch.GetTimestamp();
+        var objects = this.CreateList(); // The objects that have not been released or saved yet.
+        objects.RemoveAll(static x => !x.IsReplayed); // The data is kept until the journal can be read.
+        try
+        {
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await ForEach(objects.Count, TryRelease, cancellationToken).ConfigureAwait(false);
+                objects.RemoveAll(static x => x is null);
+                if (objects.Count == 0)
+                {
+                    break;
+                }
+
+                // Since a locked object cannot be released, wait briefly and then attempt to store and release it again.
+                await Task.Delay(IntervalInMilliseconds, cancellationToken).ConfigureAwait(false);
+                isForced |= this.CrystalControl is { } crystalControl && Stopwatch.GetElapsedTime(startTime) > crystalControl.Options.TimeoutUntilForcedRelease;
+            }
+        }
+        finally
+        {// Canceled: the collections that have been closed must accept writers again.
+            foreach (var x in objects)
+            {
+                CancelRelease(x);
+            }
+        }
+
+        exception?.Throw();
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        async ValueTask TryRelease(int index)
+        {// Removes the object from the list unless it must be tried again.
+            var node = objects[index];
+            try
+            {
+                if (node.IsPinned)
+                {// The data stays in memory.
+                    if (await node.TryStoreData().ConfigureAwait(false) == CrystalResult.NotStarted)
+                    {// Locked
+                        return;
+                    }
+                }
+                else if (!await node.StoreData(StoreMode.TryRelease, false).ConfigureAwait(false))
+                {
+                    if (!isForced || !await node.TryForceRelease().ConfigureAwait(false))
+                    {
+                        return;
+                    }
+
+                    this.Logger?.GetWriter(LogLevel.Error)?.Write(CrystalDataHashed.Unload.ForceUnloaded, node.ToString());
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {// The data stays in memory until it can be saved.
+                Interlocked.CompareExchange(ref exception, ExceptionDispatchInfo.Capture(ex), null);
+                CancelRelease(node);
+            }
+
+            objects[index] = null!;
+        }
+
+        void CancelRelease(StorageObject node)
+        {
+            if (node is { IsReleaseSuspended: true, })
+            {
+                this.AddToReleaseQueue(node);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Requests the background task to complete the release of an object.
+    /// </summary>
+    /// <param name="node">The object whose release has been suspended.</param>
+    internal void AddToReleaseQueue(StorageObject node)
+    {
+        using (this.lowestLockObject.EnterScope())
+        {
+            if (!this.releaseQueue.Contains(node))
+            {
+                this.releaseQueue.Enqueue(node);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Completes the releases that have been suspended, because a collection had a writer, or the data continued to be changed. This method is called every second.
+    /// </summary>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>A task that represents the operation.</returns>
+    internal async Task CompleteReleases(CancellationToken cancellationToken)
+    {
+        var startTime = Stopwatch.GetTimestamp();
+        for (var i = this.releaseQueue.Count; i > 0 && Stopwatch.GetElapsedTime(startTime) < ProcessingTime; i--)
+        {
+            StorageObject? node;
+            using (this.lowestLockObject.EnterScope())
+            {
+                if (!this.releaseQueue.TryDequeue(out node))
+                {
+                    return;
+                }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                await node.TryCompleteRelease().ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {// Keep the background task running (it would stop saving and releasing everything).
+                this.Logger?.GetWriter(LogLevel.Error)?.Write($"Suspended release failed: {ex.Message}");
+            }
+
+            if (node.IsReleaseSuspended)
+            {
+                this.AddToReleaseQueue(node);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Releases the objects that have not been used recently while the memory usage exceeds the limit, for a limited time.<br/>
+    /// After a failure (e.g. the disk is full), or if no object can be released, the next attempt is made in the next second.
     /// </summary>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
     /// <returns><see langword="true"/> if memory was released; <see langword="false"/> if no object could be released (e.g. all are locked), so the caller should wait.</returns>
@@ -309,8 +434,11 @@ public partial class StorageControl : IPersistable
 
         var released = false;
         StorageObject? firstUnreleased = null;
+        var remaining = Volatile.Read(ref this.onMemoryCount); // The flag of recently used objects is ignored after each object has been examined once, so that memory is released even if all objects are used all the time.
+        var startTime = Stopwatch.GetTimestamp();
         while (this.StorageReleaseRequired &&
-            !cancellationToken.IsCancellationRequested)
+            !cancellationToken.IsCancellationRequested &&
+            Stopwatch.GetElapsedTime(startTime) < ProcessingTime)
         {
             StorageObject? node;
             using (this.lowestLockObject.EnterScope())
@@ -320,13 +448,24 @@ public partial class StorageControl : IPersistable
                     firstUnreleased = null;
                 }
 
-                node = this.onMemoryHead?.onMemoryPrevious; // Get the least recently used node.
+                node = this.onMemoryHead?.onMemoryPrevious; // Get the least recently used node, unless it has the flag.
                 if (node is null || node == firstUnreleased)
                 {// No storage objects to release, or every object has been tried without release.
+                    if (!released)
+                    {// Each attempt can serialize the data.
+                        this.releaseFailureTime = currentTime;
+                    }
+
                     break;
                 }
 
                 this.UpdateLinkInternal(node);
+                if (remaining-- > 0 && node.isRecentlyUsed)
+                {// Second chance: the object has been used since it was moved to this position.
+                    node.isRecentlyUsed = false;
+                    firstUnreleased = null;
+                    continue;
+                }
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -365,28 +504,60 @@ public partial class StorageControl : IPersistable
     /// Moves the specified <see cref="StorageObject"/> to the most recently used position in the list.
     /// Updates the object's size and the total memory usage.
     /// </summary>
-    /// <param name="node">The <see cref="StorageObject"/> to move. It belongs to an enabled map, and is not pinned.</param>
+    /// <param name="node">The <see cref="StorageObject"/> to move. It belongs to an enabled map. If it is pinned, it stays in the list of the pinned objects.</param>
     /// <param name="newSize">The new size of the object.</param>
     internal void MoveToRecent(StorageObject node, int newSize)
     {
-        Debug.Assert(node.storageMap.IsEnabled && !node.IsPinned);
+        Debug.Assert(node.storageMap.IsEnabled);
 
         newSize = Math.Max(newSize, MinimumDataSize);
         using (this.lowestLockObject.EnterScope())
         {
+            if (!node.IsInMemory)
+            {// Deleted in the meantime, see StorageObject.DeleteData()
+                return;
+            }
+
+            if (node.IsPinned)
+            {// The data was loaded again after its suspended release had been completed. Its size is not included in memoryUsage.
+                node.size = newSize;
+                if (node.onMemoryNext is null)
+                {
+                    this.AddToPinnedList(node);
+                }
+
+                return;
+            }
+
             this.memoryUsage += newSize - node.size;
             node.size = newSize;
+            node.isRecentlyUsed = true;
             this.UpdateLinkInternal(node);
         }
     }
 
+    /// <summary>
+    /// Reports that the data of an object is being used, and adds the object to the list of the objects in memory if it is not in a list.
+    /// </summary>
+    /// <param name="node">The object, whose data is in memory.</param>
     internal void UpdateLink(StorageObject node)
     {
-        if (node.storageMap.IsEnabled)
-        {// If the storage map is enabled, move to recent.
+        if (node.IsLinked)
+        {// This method is called for each access, so it neither takes the lock nor changes the list. ReleaseStorage() moves the object.
+            if (!node.isRecentlyUsed)
+            {
+                node.isRecentlyUsed = true;
+            }
+        }
+        else if (node.storageMap.IsEnabled)
+        {
             using (this.lowestLockObject.EnterScope())
             {
-                this.UpdateLinkInternal(node);
+                if (node.IsInMemory && node.storageControl == this)
+                {// Otherwise, the data has been released or deleted in the meantime, or is being moved to a map by another thread, which adds the object.
+                    node.isRecentlyUsed = true;
+                    this.UpdateLinkInternal(node);
+                }
             }
         }
     }
@@ -400,9 +571,10 @@ public partial class StorageControl : IPersistable
     /// <param name="pointId">The identifier of the storage point.</param>
     /// <param name="storageObject">A reference to the <see cref="StorageObject"/> instance. If null, a new instance will be created.</param>
     /// <param name="storageMap">The <see cref="StorageMap"/> to which the <see cref="StorageObject"/> will be associated.</param>
+    /// <param name="storagePoint">The storage point that receives the identifier. It is necessary if the map is enabled.</param>
     /// <param name="file">The first storage file of an existing object, or <see langword="null"/> if the data has not been written.</param>
-    /// <returns><see langword="true"/> if the object was added to the map; <see langword="false"/> if it already exists.</returns>
-    internal bool GetOrCreate<TData>(ref ulong pointId, [NotNull] ref StorageObject? storageObject, StorageMap storageMap, StorageMigration.MovedFile? file = default)
+    /// <returns><see langword="true"/> if the object was added to the map; <see langword="false"/> if it already exists, or if the data that contains the storage point has been released. In the second case, no object is created or moved.</returns>
+    internal bool GetOrCreate<TData>(ref ulong pointId, ref StorageObject? storageObject, StorageMap storageMap, IStructuralObject? storagePoint = default, StorageMigration.MovedFile? file = default)
     {
         using (this.lowestLockObject.EnterScope())
         {
@@ -419,6 +591,7 @@ public partial class StorageControl : IPersistable
                 return false;
             }
 
+            using var previousScope = storageObject is null ? default : storageObject.storageControl.lowestLockObject.EnterScope(); // An existing object can still be used with the previous control at the same time, see SetDataControlState(). The disabled control must not wait for another one, since this is the reverse order.
             uint typeIdentifier;
             StorageObject initializedObject;
             if (storageObject is null)
@@ -428,6 +601,10 @@ public partial class StorageControl : IPersistable
                 {// Found existing StorageObject.
                     return false;
                 }
+                else if (IsReleased(storagePoint))
+                {// The new identifier would not be saved.
+                    return false;
+                }
 
                 typeIdentifier = TinyhandTypeIdentifier.GetTypeIdentifier<TData>();
                 pointId = RandomVault.Default.NextUInt64();
@@ -435,8 +612,12 @@ public partial class StorageControl : IPersistable
             }
             else
             {// Use an existing object.
-                if (storageObject.Goshujin == storageMap.StorageObjects)
-                {// Already exists in the specified StorageMap.
+                if (storageObject.Goshujin == storageMap.StorageObjects || storageObject.IsDeleted)
+                {// Already exists in the specified StorageMap, or has been deleted by another thread since it was created.
+                    return false;
+                }
+                else if (IsReleased(storagePoint))
+                {
                     return false;
                 }
 
@@ -463,6 +644,7 @@ public partial class StorageControl : IPersistable
                 writer.Write(pointId);
                 writer.Write(typeIdentifier);
                 root.AddJournalAndDispose(ref writer);
+                storageMap.ReportPoint();
             }
 
             if (file is not null)
@@ -483,6 +665,11 @@ public partial class StorageControl : IPersistable
             }
 
             Volatile.Write(ref storageObject, initializedObject);
+            if (!SnapshotScope.IsActive)
+            {// The parent must be saved with the identifier before it is released, see IsReleased(). A snapshot that is being created already includes it.
+                storagePoint?.StructuralRoot?.AddToSaveQueue();
+            }
+
             return true;
         }
     }
@@ -495,23 +682,33 @@ public partial class StorageControl : IPersistable
         }
     }
 
-    internal void Release(StorageObject node, bool removeFromStorageMap)
+    internal void Release(StorageObject node)
     {
         using (this.lowestLockObject.EnterScope())
         {
-            this.ReleaseInternal(node, removeFromStorageMap);
+            this.ReleaseInternal(node, false);
         }
     }
 
-    internal void AddStorage(StorageObject storageObject, StorageId storageId)
-    {// Set the latest storage file of the object, and delete the file that exceeds the number of histories.
+    /// <summary>
+    /// Applies a record of the latest storage file of an object, and deletes the file that exceeds the number of histories.
+    /// </summary>
+    /// <param name="storageObject">The object.</param>
+    /// <param name="storageId">The storage file.</param>
+    /// <returns><see langword="true"/> if the object already referred to the file as an older version, because the later versions had been lost.</returns>
+    internal bool AddStorage(StorageObject storageObject, StorageId storageId)
+    {
         ulong fileIdToDelete;
+        bool isOlderVersion;
         using (this.lowestLockObject.EnterScope())
         {
+            isOlderVersion = storageId.IsValid && storageObject.storageId0.FileId != storageId.FileId &&
+                (storageObject.storageId1.FileId == storageId.FileId || storageObject.storageId2.FileId == storageId.FileId);
             fileIdToDelete = AddStorageInternal(storageObject, storageId);
         }
 
         this.DeleteObsoleteFile(storageObject, fileIdToDelete);
+        return isOlderVersion;
     }
 
     /// <summary>
@@ -523,12 +720,31 @@ public partial class StorageControl : IPersistable
     /// <param name="recordState">The record state obtained before the data was serialized.</param>
     /// <param name="journalPosition">The journal position obtained before the data was serialized.</param>
     /// <param name="file">The file of moved data, or <see langword="null"/> if the file has already been written.</param>
-    internal void CompleteStore(StorageObject storageObject, StorageId storageId, uint recordState, ulong journalPosition, StorageMigration.MovedFile? file = default)
+    /// <returns><see langword="false"/> if all files of the storage have been deleted since the new file was created, so that the data must be written again.</returns>
+    internal bool CompleteStore(StorageObject storageObject, StorageId storageId, uint recordState, ulong journalPosition, StorageMigration.MovedFile? file = default)
     {
+        if (!storageId.IsValid && storageObject.UnsavedPosition == 0 && !storageObject.IsMoving)
+        {// Not changed
+            return true;
+        }
+
         ulong fileIdToDelete = default;
+        IStructuralObject? storagePoint;
         using (this.lowestLockObject.EnterScope())
         {
-            if (!storageId.IsValid && storageObject.UnsavedPosition != 0)
+            if (storageId.IsValid && !storageObject.storageMap.Storage.HasFile(storageId.FileId))
+            {// See RemoveStorageFiles(). The file may have been written after the deletion.
+                this.DeleteObsoleteFile(storageObject, storageId.FileId);
+                return false;
+            }
+
+            var isObsolete = file is not null && storageObject.IsRestorable;
+            if (isObsolete)
+            {// Another thread has stored or deleted the data in the meantime, so the file can be older than the latest one.
+                fileIdToDelete = storageId.FileId;
+                storageId = default;
+            }
+            else if (!storageId.IsValid && storageObject.UnsavedPosition != 0)
             {// The changes cancel each other out. Advance the position, since the file already reflects them.
                 storageId = new(journalPosition, storageObject.storageId0.FileId, storageObject.storageId0.Hash);
             }
@@ -536,7 +752,10 @@ public partial class StorageControl : IPersistable
             if (storageId.IsValid)
             {
                 fileIdToDelete = AddStorageInternal(storageObject, storageId);
+                storageObject.SetFirstFilePending(file is not null);
                 storageObject.AddStorageJournal();
+                storageObject.storageMap.Storage.CommitFile(storageId.FileId);
+                storageObject.storageMap.ReportFile();
                 if (file is not null)
                 {
                     storageObject.storageMap.Migration!.AddFile(file, storageObject);
@@ -545,7 +764,17 @@ public partial class StorageControl : IPersistable
                 storageObject.SetRestorable(true);
             }
 
-            storageObject.UpdateUnsavedPosition(recordState, journalPosition);
+            if (!isObsolete)
+            {
+                storageObject.UpdateUnsavedPosition(recordState, journalPosition);
+            }
+
+            storagePoint = this.CompleteMoveInternal(storageObject);
+        }
+
+        if (storagePoint is not null)
+        {
+            storageObject.RecordPointId(storagePoint);
         }
 
         if (storageId.IsValid)
@@ -554,22 +783,56 @@ public partial class StorageControl : IPersistable
         }
 
         this.DeleteObsoleteFile(storageObject, fileIdToDelete);
+        return true;
     }
 
     /// <summary>
-    /// Waits until the first files of the data that is being moved from its parents have been written, regardless of the results.
+    /// Prevents the journal from being saved until the data of an object can be restored without its parent.<br/>
+    /// Call it before a record that contains the identifier of the object is added (e.g. the parent is added to a collection), since the data in the previous version of the parent may not be available after that record.
     /// </summary>
-    /// <param name="timeout">The maximum time to wait for each storage.</param>
-    /// <returns>A task that represents the operation.</returns>
-    internal async Task WaitForMovedData(TimeSpan timeout)
+    /// <param name="storageObject">The object whose data is being moved.</param>
+    internal void HoldJournal(StorageObject storageObject)
     {
-        foreach (var x in Volatile.Read(ref this.storageMaps))
+        if (this.CrystalControl?.Journal is null)
         {
-            if (x.Migration is { } migration)
+            return;
+        }
+
+        using (this.lowestLockObject.EnterScope())
+        {
+            if (storageObject.TryHoldJournal())
             {
-                await migration.WaitForFiles(timeout).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                Volatile.Write(ref this.numberOfHeldObjects, this.numberOfHeldObjects + 1);
             }
         }
+    }
+
+    /// <summary>
+    /// Waits until the journal can be saved, see <see cref="HoldJournal(StorageObject)"/>.
+    /// </summary>
+    /// <param name="timeout">The maximum time to wait.</param>
+    /// <returns><see langword="false"/> if the journal must not be saved now, because a file could not be written, or after the timeout.</returns>
+    internal async Task<bool> WaitForMovedData(TimeSpan timeout)
+    {
+        var timestamp = Stopwatch.GetTimestamp();
+        while (this.IsJournalHeld)
+        {
+            Task? task = default;
+            foreach (var x in Volatile.Read(ref this.storageMaps))
+            {
+                task ??= x.Migration?.GetTask();
+            }
+
+            var remaining = timeout - Stopwatch.GetElapsedTime(timestamp);
+            if (task is null || remaining <= TimeSpan.Zero)
+            {// The data that could not be written is saved again by the background task.
+                return !this.IsJournalHeld;
+            }
+
+            await task.WaitAsync(remaining).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -578,18 +841,92 @@ public partial class StorageControl : IPersistable
     /// <param name="storageObject">The object whose data has been moved.</param>
     internal void CompleteMove(StorageObject storageObject)
     {
+        IStructuralObject? storagePoint;
         using (this.lowestLockObject.EnterScope())
         {
             storageObject.SetRestorable(true);
+            storagePoint = this.CompleteMoveInternal(storageObject);
+        }
+
+        if (storagePoint is not null)
+        {
+            storageObject.RecordPointId(storagePoint);
         }
     }
 
-    internal void RemoveLatestStorage(StorageObject storageObject)
-    {// The latest storage file has been lost, so the previous one is used.
+    /// <summary>
+    /// Updates the state of an object whose data can be restored without the parent, or has been deleted. The caller must hold the lock, and has updated the object.
+    /// </summary>
+    /// <param name="storageObject">The object.</param>
+    /// <returns>The storage point whose identifier must be recorded after the lock has been released, see <see cref="StorageObject.RecordPointId(IStructuralObject)"/>, or <see langword="null"/>.</returns>
+    internal IStructuralObject? CompleteMoveInternal(StorageObject storageObject)
+    {
+        if (storageObject.CompleteMove(out var storagePoint))
+        {
+            Volatile.Write(ref this.numberOfHeldObjects, this.numberOfHeldObjects - 1);
+        }
+
+        return storagePoint;
+    }
+
+    /// <summary>
+    /// Postpones the journal record that replaces the data in the parent with the identifier of the object. It is added as soon as the data can be restored without the parent.
+    /// </summary>
+    /// <param name="storageObject">The object whose data has been moved.</param>
+    /// <param name="storagePoint">The storage point that holds the object.</param>
+    /// <returns><see langword="false"/> if the record can be added now.</returns>
+    internal bool TryPostponeRecord(StorageObject storageObject, IStructuralObject storagePoint)
+    {
+        if (!storageObject.IsMoving)
+        {
+            return false;
+        }
+
+        using (this.lowestLockObject.EnterScope())
+        {
+            if (!storageObject.IsMoving)
+            {
+                return false;
+            }
+
+            storageObject.SetPointToRecord(storagePoint);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Gets the storage point whose identifier has not been recorded, because the data is being moved.
+    /// </summary>
+    /// <param name="storageObject">The object, which is about to be deleted.</param>
+    /// <returns>The storage point, or <see langword="null"/>.</returns>
+    internal IStructuralObject? TakePointToRecord(StorageObject storageObject)
+    {
+        using (this.lowestLockObject.EnterScope())
+        {
+            return storageObject.TakePointToRecord();
+        }
+    }
+
+    /// <summary>
+    /// Uses the previous storage file, because the latest one has been lost.
+    /// </summary>
+    /// <param name="storageObject">The object.</param>
+    /// <param name="journalPosition">The new position of the previous file if the changes that follow it cannot be restored, or 0 to keep its position.</param>
+    internal void RemoveLatestStorage(StorageObject storageObject, ulong journalPosition = 0)
+    {
         ulong fileIdToDelete;
         using (this.lowestLockObject.EnterScope())
         {
             fileIdToDelete = storageObject.RemoveLatestStorage();
+            if (journalPosition != 0 && storageObject.storageId0.IsValid)
+            {
+                storageObject.storageId0 = new(journalPosition, storageObject.storageId0.FileId, storageObject.storageId0.Hash);
+            }
+
+            if (fileIdToDelete != 0 && !ReplayScope.IsActive)
+            {// Otherwise, a replay on an older map would move the lost file to the history, and delete a valid one. If there is no other file, it would not apply the changes of new data.
+                storageObject.AddStorageJournal();
+            }
         }
 
         this.DeleteObsoleteFile(storageObject, fileIdToDelete);
@@ -612,7 +949,13 @@ public partial class StorageControl : IPersistable
         }
     }
 
-    internal void EraseStorage(StorageObject storageObject, bool writeJournal)
+    /// <summary>
+    /// Removes an object, whose data has been deleted, and its files.
+    /// </summary>
+    /// <param name="storageObject">The object.</param>
+    /// <param name="writeJournal">Whether to record the deletion.</param>
+    /// <returns><see langword="false"/> if another thread has moved the object to a map in the meantime. Call the method of <see cref="StorageObject.storageControl"/> again.</returns>
+    internal bool EraseStorage(StorageObject storageObject, bool writeJournal)
     {
         ulong id0;
         ulong id1;
@@ -621,9 +964,15 @@ public partial class StorageControl : IPersistable
 
         using (this.lowestLockObject.EnterScope())
         {
+            if (storageObject.storageControl != this)
+            {
+                return false;
+            }
+
             if (writeJournal)
             {
                 storageObject.AddDeleteJournal();
+                storageObject.storageMap.ReportPoint();
             }
 
             this.ReleaseInternal(storageObject, true);
@@ -638,6 +987,10 @@ public partial class StorageControl : IPersistable
             storageObject.storageId1 = default;
             storageObject.storageId2 = default;
             // this.storageId3 = default;
+
+            storageObject.SetFirstFilePending(false);
+            storageObject.SetRestorable(true); // There is nothing to restore.
+            this.CompleteMoveInternal(storageObject);
         }
 
         storageObject.storageMap.AddToSaveQueue();
@@ -651,35 +1004,103 @@ public partial class StorageControl : IPersistable
         {
             storage.DeleteAndForget(ref id3);
         }*/
+
+        return true;
     }
 
     /// <summary>
-    /// Saves the objects whose save delay has elapsed. Locked objects are tried again in the next second, so they do not delay the others.
+    /// Updates the objects of a map whose storage files have been deleted.
+    /// </summary>
+    /// <param name="storageMap">The map.</param>
+    /// <param name="deletedObjects">The objects of the deleted crystal, or <see langword="null"/> if no other crystal uses the storage.</param>
+    internal void RemoveStorageFiles(StorageMap storageMap, List<StorageObject>? deletedObjects)
+    {
+        using (this.lowestLockObject.EnterScope())
+        {
+            deletedObjects ??= new(storageMap.StorageObjects);
+            foreach (var x in deletedObjects)
+            {
+                if (x.storageMap == storageMap)
+                {
+                    this.ReleaseInternal(x, true);
+                    x.RemoveStorageFiles(true);
+                    this.CompleteMoveInternal(x);
+                }
+            }
+
+            foreach (var x in storageMap.StorageObjects)
+            {
+                x.RemoveStorageFiles(false);
+                this.CompleteMoveInternal(x);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Saves the data in memory that belongs to a map. Data that is locked or cannot be saved is saved by the background task as soon as possible.
+    /// </summary>
+    /// <param name="storageMap">The map.</param>
+    /// <returns>A task that represents the operation.</returns>
+    internal async Task StoreObjects(StorageMap storageMap)
+    {
+        foreach (var x in this.CreateList())
+        {
+            if (x.storageMap != storageMap)
+            {
+                continue;
+            }
+
+            try
+            {
+                if ((await x.TryStoreData().ConfigureAwait(false)).IsSuccess())
+                {
+                    continue;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                this.Logger?.GetWriter(LogLevel.Error)?.Write(ex.Message);
+            }
+
+            this.AddToSaveQueue(x, true);
+        }
+    }
+
+    /// <summary>
+    /// Saves the objects whose save delay has elapsed, for a limited time. Locked objects are tried again in the next second, so they do not delay the others.
     /// </summary>
     /// <param name="tempArray">The array that receives the objects of a batch.</param>
     /// <param name="crystalControl">The control.</param>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
-    /// <returns><see langword="true"/> if there were objects to be saved.</returns>
-    internal async Task<bool> ProcessSaveQueue(StorageObject[] tempArray, CrystalControl crystalControl, CancellationToken cancellationToken)
+    /// <returns><see langword="true"/> if the time was not sufficient, and there may be more objects to be saved now.</returns>
+    internal async Task<bool> ProcessSaveQueue(StorageObject?[] tempArray, CrystalControl crystalControl, CancellationToken cancellationToken)
     {
         var threshold = crystalControl.SystemTimeInSeconds - crystalControl.DefaultSaveDelaySeconds;
         var result = false;
+        var startTime = Stopwatch.GetTimestamp();
         List<Task>? lockedObjects = default;
         while (true)
         {
             var count = 0;
             using (this.lowestLockObject.EnterScope())
             {
-                while (this.saveQueueHead is not null && count < tempArray.Length)
+                var node = this.saveQueueHead;
+                var last = node?.saveQueuePrevious;
+                while (node is not null && count < tempArray.Length)
                 {
-                    var node = this.saveQueueHead;
-                    if (node.saveQueueTime > threshold)
-                    {// Not yet time to save.
+                    var next = node == last ? null : node.saveQueueNext;
+                    if (node.saveQueueTime <= threshold)
+                    {
+                        this.RemoveFromSaveQueue(node);
+                        tempArray[count++] = node;
+                    }
+                    else if (node.saveQueueTime != threshold + 1)
+                    {// Not yet time to save. The objects behind it were added later.
                         break;
                     }
 
-                    this.RemoveFromSaveQueue(node);
-                    tempArray[count++] = node;
+                    // Otherwise, the object is saved in the next second. It can be before older objects (see AddToSaveQueue()), and must not delay them.
+                    node = next;
                 }
             }
 
@@ -687,22 +1108,24 @@ public partial class StorageControl : IPersistable
             {
                 break;
             }
-            else
-            {
-                result = true;
-            }
 
+            await ForEach(count, TryStoreAt, cancellationToken).ConfigureAwait(false);
             for (var i = 0; i < count; i++)
             {
-                if (!await TryStore(tempArray[i], TimeSpan.Zero).ConfigureAwait(false))
+                if (tempArray[i] is { } lockedObject)
                 {// The object may be locked by many users one after another, so a short wait is necessary to save it at some time.
-                    (lockedObjects ??= new()).Add(WaitAndStore(tempArray[i]));
+                    tempArray[i] = null;
+                    (lockedObjects ??= new()).Add(WaitAndStore(lockedObject));
                 }
             }
 
-            Array.Clear(tempArray, 0, count);
             if (count < tempArray.Length)
             {
+                break;
+            }
+            else if (Stopwatch.GetElapsedTime(startTime) >= ProcessingTime)
+            {
+                result = true;
                 break;
             }
         }
@@ -714,21 +1137,31 @@ public partial class StorageControl : IPersistable
 
         return result;
 
-        async Task<bool> TryStore(StorageObject node, TimeSpan timeout)
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        async ValueTask TryStoreAt(int index)
+        {// Removes the object from the array unless it is locked.
+            if (await TryStore(tempArray[index]!, TimeSpan.Zero).ConfigureAwait(false))
+            {
+                tempArray[index] = null;
+            }
+        }
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        async ValueTask<bool> TryStore(StorageObject node, TimeSpan timeout)
         {// Returns false if the object is locked.
             try
             {
-                var storeResult = await node.TryStoreData(true, timeout, cancellationToken).ConfigureAwait(false);
+                var storeResult = await node.TryStoreData(timeout, cancellationToken).ConfigureAwait(false);
                 if (storeResult == CrystalResult.DataIsLocked)
                 {
-                    this.AddToSaveQueue(node, node.IsReleaseSuspended);
+                    this.AddToSaveQueue(node, crystalControl.DefaultSaveDelaySeconds == 0);
                 }
 
                 return storeResult != CrystalResult.NotStarted;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {// Keep the background task running (it would stop saving and releasing everything).
-                this.AddToSaveQueue(node);
+                this.AddToSaveQueue(node, crystalControl.DefaultSaveDelaySeconds == 0); // Not in the same second
                 this.Logger?.GetWriter(LogLevel.Error)?.Write($"Queued storage save failed: {ex.Message}");
                 return true;
             }
@@ -747,7 +1180,7 @@ public partial class StorageControl : IPersistable
     /// Adds the object to the save queue.
     /// </summary>
     /// <param name="node">The object to be saved. If its data was changed, a memory barrier is necessary before the call.</param>
-    /// <param name="isUrgent">Whether to process the object the next time instead of after the save delay.</param>
+    /// <param name="isUrgent">Whether to process the object in the next second instead of after the save delay. The request does not postpone an object that has already been added.</param>
     internal void AddToSaveQueue(StorageObject node, bool isUrgent = false)
     {
         if (this.CrystalControl is not { } crystalControl)
@@ -761,20 +1194,20 @@ public partial class StorageControl : IPersistable
 
         using (this.lowestLockObject.EnterScope())
         {
-            if (node.saveQueueTime != 0)
-            {
-                if (!isUrgent)
-                {
-                    return;
-                }
-
-                this.RemoveFromSaveQueue(node);
-            }
-
             var time = crystalControl.SystemTimeInSeconds;
             if (isUrgent)
             {
                 time -= crystalControl.DefaultSaveDelaySeconds - 1;
+            }
+
+            if (node.saveQueueTime != 0)
+            {
+                if (!isUrgent || node.saveQueueTime <= time)
+                {// Repeated requests must not postpone the save.
+                    return;
+                }
+
+                this.RemoveFromSaveQueue(node);
             }
 
             node.saveQueueTime = time == 0 ? 1 : time; // 0: Not added
@@ -857,16 +1290,56 @@ public partial class StorageControl : IPersistable
         return true;
     }*/
 
-    private static ulong AddStorageInternal(StorageObject storageObject, StorageId storageId)
-    {// Lock:StorageControl. Returns the file to delete, or 0.
-        ulong fileIdToDelete;
-        if (storageObject.storageId0.IsValid && storageObject.storageId0.FileId == storageId.FileId)
-        {// The same file
-            fileIdToDelete = 0;
-            storageObject.storageId0 = storageId;
-            return fileIdToDelete;
+    /// <summary>
+    /// Determines whether the data that contains a storage point has been released, or replaced. The application still refers to the old object, whose changes are not saved.
+    /// </summary>
+    private static bool IsReleased(IStructuralObject? structuralObject)
+    {// Lock:StorageControl. The data of crystals and storage points is also released while holding this lock.
+        while (structuralObject?.StructuralParent is { } parent)
+        {
+            if (parent is StorageObject storageObject)
+            {
+                return !storageObject.IsData(structuralObject);
+            }
+            else if (parent is ICrystalInternal crystal)
+            {
+                return !crystal.IsData(structuralObject);
+            }
+
+            structuralObject = parent;
         }
 
+        return false;
+    }
+
+    private static ulong AddStorageInternal(StorageObject storageObject, StorageId storageId)
+    {// Lock:StorageControl. Returns the file to delete, or 0.
+        if (storageObject.storageId0.IsValid && storageObject.storageId0.FileId == storageId.FileId)
+        {// The same file
+            storageObject.storageId0 = storageId;
+            return 0;
+        }
+        else if (storageObject.storageId1.IsValid && storageObject.storageId1.FileId == storageId.FileId)
+        {// An older file is used again, because the later one was lost. It must not be deleted.
+            storageObject.storageId0 = storageId;
+            storageObject.storageId1 = storageObject.storageId2;
+            storageObject.storageId2 = default;
+            return 0;
+        }
+        else if (storageObject.storageId2.IsValid && storageObject.storageId2.FileId == storageId.FileId)
+        {
+            storageObject.storageId0 = storageId;
+            storageObject.storageId1 = default;
+            storageObject.storageId2 = default;
+            return 0;
+        }
+
+        if (storageObject.storageId0.IsValid && storageObject.UnsavedPosition.CircularCompareTo(storageObject.storageId0.JournalPosition) > 0)
+        {// The previous file contains all changes before the first unsaved one. Earlier records may have been deleted, or their changes have been given up.
+            storageObject.storageId0 = new(storageObject.UnsavedPosition, storageObject.storageId0.FileId, storageObject.storageId0.Hash);
+        }
+
+        ulong fileIdToDelete;
         var numberOfHistories = storageObject.storageMap.Storage.NumberOfHistoryFiles;
         if (numberOfHistories <= 1)
         {
@@ -890,12 +1363,84 @@ public partial class StorageControl : IPersistable
         return fileIdToDelete;
     }
 
+    /// <summary>
+    /// Calls a function for each index with several tasks, because the filers execute several operations at the same time.
+    /// </summary>
+    /// <param name="count">The number of calls.</param>
+    /// <param name="function">The function, which receives the index.</param>
+    /// <param name="cancellationToken">A token to cancel the operation. The functions that have been called are completed.</param>
+    /// <returns>A task that represents the operation.</returns>
+    private static async Task ForEach(int count, Func<int, ValueTask> function, CancellationToken cancellationToken)
+    {
+        var index = -1;
+        var tasks = new Task[Math.Min(count, NumberOfTasks)];
+        for (var i = tasks.Length - 1; i >= 0; i--)
+        {
+            tasks[i] = i > 0 ? Task.Run(Process, CancellationToken.None) : Process();
+        }
+
+        await Task.WhenAll(tasks).ConfigureAwait(false);
+
+        async Task Process()
+        {
+            for (var i = Interlocked.Increment(ref index); i < count; i = Interlocked.Increment(ref index))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await function(i).ConfigureAwait(false);
+            }
+        }
+    }
+
     private static void AddToList(List<StorageObject> list, StorageObject? head)
     {
         for (var node = head; node is not null; node = node.onMemoryNext == head ? null : node.onMemoryNext)
         {
             list.Add(node);
         }
+    }
+
+    private static void AddFirst(ref StorageObject? head, StorageObject node)
+    {
+        if (head is null)
+        {// First node
+            node.onMemoryNext = node;
+            node.onMemoryPrevious = node;
+        }
+        else
+        {
+            node.onMemoryNext = head;
+            node.onMemoryPrevious = head.onMemoryPrevious;
+            head.onMemoryPrevious!.onMemoryNext = node;
+            head.onMemoryPrevious = node;
+        }
+
+        head = node;
+    }
+
+    private static bool TryRemove(ref StorageObject? head, StorageObject node)
+    {
+        if (node.onMemoryPrevious is null || node.onMemoryNext is null)
+        {
+            return false;
+        }
+
+        if (node.onMemoryNext == node)
+        {
+            head = null;
+        }
+        else
+        {
+            node.onMemoryNext.onMemoryPrevious = node.onMemoryPrevious;
+            node.onMemoryPrevious.onMemoryNext = node.onMemoryNext;
+            if (head == node)
+            {
+                head = node.onMemoryNext;
+            }
+        }
+
+        node.onMemoryPrevious = default;
+        node.onMemoryNext = default;
+        return true;
     }
 
     private void DeleteObsoleteFile(StorageObject storageObject, ulong fileId)
@@ -908,96 +1453,39 @@ public partial class StorageControl : IPersistable
 
     private void AddToMemoryList(StorageObject node)
     {
-        if (this.onMemoryHead is null)
-        {// First node
-            this.onMemoryHead = node;
-            node.onMemoryNext = node;
-            node.onMemoryPrevious = node;
-            return;
-        }
-
-        node.onMemoryNext = this.onMemoryHead;
-        node.onMemoryPrevious = this.onMemoryHead!.onMemoryPrevious;
-        this.onMemoryHead.onMemoryPrevious!.onMemoryNext = node;
-        this.onMemoryHead.onMemoryPrevious = node;
-        this.onMemoryHead = node;
+        this.onMemoryCount++;
+        AddFirst(ref this.onMemoryHead, node);
     }
 
     private void AddToPinnedList(StorageObject node)
     {
-        if (this.pinnedHead is null)
-        {// First node
-            this.pinnedHead = node;
-            node.onMemoryNext = node;
-            node.onMemoryPrevious = node;
-            return;
-        }
-
-        node.onMemoryNext = this.pinnedHead;
-        node.onMemoryPrevious = this.pinnedHead!.onMemoryPrevious;
-        this.pinnedHead.onMemoryPrevious!.onMemoryNext = node;
-        this.pinnedHead.onMemoryPrevious = node;
-        this.pinnedHead = node;
+        this.pinnedCount++;
+        AddFirst(ref this.pinnedHead, node);
     }
 
     private void RemoveFromMemoryList(StorageObject node)
     {
-        if (node.onMemoryPrevious is null || node.onMemoryNext is null)
+        if (!TryRemove(ref this.onMemoryHead, node))
         {
             return;
         }
 
+        this.onMemoryCount--;
         if (node.storageMap.IsEnabled)
         {
             this.memoryUsage -= node.Size;
         }
 
         node.size = 0;
-
-        if (node.onMemoryNext == node)
-        {
-            this.onMemoryHead = null;
-        }
-        else
-        {
-            node.onMemoryNext.onMemoryPrevious = node.onMemoryPrevious;
-            node.onMemoryPrevious.onMemoryNext = node.onMemoryNext;
-            if (this.onMemoryHead == node)
-            {
-                this.onMemoryHead = node.onMemoryNext;
-            }
-        }
-
-        node.onMemoryPrevious = default;
-        node.onMemoryNext = default;
     }
 
     private void RemoveFromPinnedList(StorageObject node)
     {
-        if (node.onMemoryPrevious is null || node.onMemoryNext is null)
-        {
-            return;
+        if (TryRemove(ref this.pinnedHead, node))
+        {// The size of pinned data is not included in memoryUsage (see SetStorageSize()), so it is not subtracted.
+            this.pinnedCount--;
+            node.size = 0;
         }
-
-        // The size of pinned data is not included in memoryUsage (see SetStorageSize()), so it is not subtracted.
-        node.size = 0;
-
-        if (node.onMemoryNext == node)
-        {
-            this.pinnedHead = null;
-        }
-        else
-        {
-            node.onMemoryNext.onMemoryPrevious = node.onMemoryPrevious;
-            node.onMemoryPrevious.onMemoryNext = node.onMemoryNext;
-            if (this.pinnedHead == node)
-            {
-                this.pinnedHead = node.onMemoryNext;
-            }
-        }
-
-        node.onMemoryPrevious = default;
-        node.onMemoryNext = default;
     }
 
     private void ReleaseInternal(StorageObject node, bool removeFromStorageMap)
@@ -1048,42 +1536,20 @@ public partial class StorageControl : IPersistable
 
     private void UpdateLinkInternal(StorageObject node)
     {
-        if (node.IsPinned)
+        if (node.IsPinned || node == this.onMemoryHead)
         {// Pinned data does not update links.
             return;
         }
 
-        if (node.onMemoryNext is null ||
-            node.onMemoryPrevious is null)
-        {// Not added to the list.
-            if (this.onMemoryHead is null)
-            {// First node
-                this.onMemoryHead = node;
-                node.onMemoryNext = node;
-                node.onMemoryPrevious = node;
-                return;
-            }
-        }
-        else
-        {// Remove the node from the list.
-            if (node.onMemoryNext == node)
-            {// Only one node in the list.
-                return;
-            }
-
+        if (node.onMemoryNext is not null &&
+            node.onMemoryPrevious is not null)
+        {// Remove the node from the list, which also contains the head. The links are not cleared, since IsLinked is read without the lock.
             node.onMemoryNext.onMemoryPrevious = node.onMemoryPrevious;
             node.onMemoryPrevious.onMemoryNext = node.onMemoryNext;
-            if (this.onMemoryHead == node)
-            {
-                this.onMemoryHead = node.onMemoryNext;
-            }
+            this.onMemoryCount--;
         }
 
-        node.onMemoryNext = this.onMemoryHead;
-        node.onMemoryPrevious = this.onMemoryHead!.onMemoryPrevious;
-        this.onMemoryHead.onMemoryPrevious!.onMemoryNext = node;
-        this.onMemoryHead.onMemoryPrevious = node;
-        this.onMemoryHead = node;
+        this.AddToMemoryList(node);
     }
 
     /// <summary>
@@ -1091,43 +1557,25 @@ public partial class StorageControl : IPersistable
     /// </summary>
     private List<StorageObject> CreateList()
     {
-        List<StorageObject> list = new();
         using (this.lowestLockObject.EnterScope())
         {
+            List<StorageObject> list = new(this.onMemoryCount + this.pinnedCount);
             AddToList(list, this.onMemoryHead);
             AddToList(list, this.pinnedHead);
+            return list;
         }
-
-        return list;
     }
 
-    private List<StorageObject> CreateOnMemoryList()
-    {
-        List<StorageObject> list = new();
-        using (this.lowestLockObject.EnterScope())
-        {
-            AddToList(list, this.onMemoryHead);
-        }
-
-        return list;
-    }
-
-    private List<StorageObject> CreatePinnedList()
-    {
-        List<StorageObject> list = new();
-        using (this.lowestLockObject.EnterScope())
-        {
-            AddToList(list, this.pinnedHead);
-        }
-
-        return list;
-    }
-
-    internal void PinObject(StorageObject node)
+    /// <summary>
+    /// Keeps the data of an object in memory.
+    /// </summary>
+    /// <param name="node">The object.</param>
+    /// <returns><see langword="false"/> if another thread has moved the object to a map in the meantime. Call the method of <see cref="StorageObject.storageControl"/> again.</returns>
+    internal bool PinObject(StorageObject node)
     {
         using (this.lowestLockObject.EnterScope())
         {
-            this.ChangeDataControlStateInternal(node, node.dataControlState | DataControlState.Pinned);
+            return this.TryChangeDataControlState(node, node.dataControlState | DataControlState.Pinned);
 
             /*if (!node.IsPinned)
             {
@@ -1140,21 +1588,36 @@ public partial class StorageControl : IPersistable
         }
     }
 
-    internal void SetDataControlState(StorageObject node, DataControlState newState)
+    /// <summary>
+    /// Changes the control state of an object.
+    /// </summary>
+    /// <param name="node">The object.</param>
+    /// <param name="newState">The new state.</param>
+    /// <returns><see langword="false"/> if another thread has moved the object to a map in the meantime. Call the method of <see cref="StorageObject.storageControl"/> again.</returns>
+    internal bool SetDataControlState(StorageObject node, DataControlState newState)
     {
         using (this.lowestLockObject.EnterScope())
         {
-            this.ChangeDataControlStateInternal(node, newState);
+            return this.TryChangeDataControlState(node, newState);
         }
     }
 
-    internal void ChangeDataControlStateInternal(StorageObject node, DataControlState newState)
-    {
+    private bool TryChangeDataControlState(StorageObject node, DataControlState newState)
+    {// Lock:StorageControl
+        if (node.storageControl != this)
+        {
+            return false;
+        }
+        else if (node.IsDeleted)
+        {// The object has been removed from the lists, or is about to be removed.
+            return true;
+        }
+
         var oldState = node.dataControlState;
         if (!node.storageMap.IsEnabled)
         {
             node.dataControlState = newState;
-            return;
+            return true;
         }
 
         var size = node.size;
@@ -1180,5 +1643,6 @@ public partial class StorageControl : IPersistable
         }
 
         node.dataControlState = newState;
+        return true;
     }
 }

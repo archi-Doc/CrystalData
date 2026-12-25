@@ -7,6 +7,7 @@ using CrystalData;
 using Tinyhand;
 using ValueLink;
 using Xunit;
+using static xUnitTest.TestHelper;
 
 namespace xUnitTest.CrystalDataTest;
 
@@ -25,7 +26,7 @@ public class StorageCleanupTest
     [InlineData(false, true, 3)]
     public async Task FilesLeftByCrashesAreDeleted(bool hasJournal, bool hasBackup, int histories)
     {
-        await using var scope = new RecoveryScope { HasJournal = hasJournal, HasBackup = hasBackup, StorageHistoryFiles = histories, };
+        await using var scope = new RecoveryScope { HasJournal = hasJournal, HasBackup = hasBackup, StorageHistoryFiles = histories, HasBackgroundTask = false, };
         var control = await scope.Start(Register);
         var data = await Create(control);
         await control.Store(TestContext.Current.CancellationToken);
@@ -41,7 +42,7 @@ public class StorageCleanupTest
             await StoreAll(data);
             await scope.Crash(false);
             scope.AgeFiles();
-            control = await scope.Start(Register);
+            control = await scope.Start(Register, false); // The background task would delete the files before they are counted if the computer is slow.
             data = control.GetCrystal<RandomRoot>().Data;
             await AssertAll(data, histories);
         }
@@ -177,6 +178,7 @@ public class StorageCleanupTest
         var control = await scope.Start(Register);
         var data = await Create(control);
         await control.Store(TestContext.Current.CancellationToken);
+        await control.MergeJournalForTest(); // The journal is also saved before the snapshots.
         for (var i = 2; i < 5; i++)
         {// Recorded in the journal only
             if (isNew)
@@ -212,6 +214,41 @@ public class StorageCleanupTest
             Assert.True(File.Exists(Path.Combine(scope.StorageDirectory, KeepFilename)));
             await scope.Crash(false);
         }
+    }
+
+    [Fact]
+    public async Task LostFilesAtTheEndOfTheJournalAreNotDetected()
+    {
+        await using var scope = new RecoveryScope();
+        var control = await scope.Start(Register);
+        var data = await Create(control);
+        await control.Store(TestContext.Current.CancellationToken);
+        await control.MergeJournalForTest(); // The journal is also saved before the snapshots.
+        for (var i = 0; i < 3; i++)
+        {
+            await AddItem(data, NumberOfItems + i);
+            Assert.True(await GetPoint(data, NumberOfItems + i).StoreData(StoreMode.StoreOnly));
+            await control.StoreJournal();
+        }
+
+        await scope.WaitForFiler();
+        await scope.Crash();
+        Assert.Equal(NumberOfItems + 3, GetFiles(scope).Length);
+        var books = Directory.GetFiles(scope.JournalDirectory).Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal(4, books.Length);
+        foreach (var x in books[^2..])
+        {
+            File.Delete(x);
+        }
+
+        // It looks like a crash before the journal was saved, so the files of the last two points are regarded as left by the crash.
+        scope.AgeFiles();
+        control = await scope.Start(Register);
+        await scope.CleanStorages();
+        Assert.Equal(NumberOfItems + 1, GetFiles(scope).Length);
+        Assert.Equal(GetReferencedFiles(control), GetFiles(scope));
+        Assert.False(File.Exists(Path.Combine(scope.StorageDirectory, KeepFilename)));
+        await AssertAll(control.GetCrystal<RandomRoot>().Data, 1);
     }
 
     [Theory]
@@ -459,7 +496,7 @@ public class StorageCleanupTest
         scope.AgeFiles();
         var control = await scope.Start(Register);
         var data = control.GetCrystal<RandomRoot>().Data;
-        var values = new int[NumberOfItems];
+        var values = Enumerable.Repeat(1, NumberOfItems).ToArray(); // The current values. The test can end before each worker has started.
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         var workers = Enumerable.Range(0, NumberOfItems).Select(x => Task.Run(async () =>
         {
@@ -494,6 +531,50 @@ public class StorageCleanupTest
             {
                 Assert.Equal(values[i], (await GetPoint(data, i).TryGet())!.Value);
             }
+        }
+    }
+
+    [Fact]
+    public async Task FileOfMovedDataThatIsBeingWrittenIsNotRegardedAsLost()
+    {
+        // One crystal uses the storage, and the data of the other one is stored in its own file.
+        await using var scope = new RecoveryScope { HasJournal = false, Options = new() { FilerTimeout = TimeSpan.FromMinutes(1), }, };
+        var control = await scope.Start(x => RegisterBoth(x, false));
+        var data = await Create(control);
+        control.GetCrystal<MigrationRoot>().Data.Text.Set("Text");
+        await control.Store(TestContext.Current.CancellationToken);
+        await SetAll(data, 2);
+        await StoreAll(data);
+        await scope.Crash(false);
+        scope.AgeFiles();
+        Assert.Equal(NumberOfItems * 2, scope.GetStorageFiles().Length);
+
+        // The storage is added to the second crystal. Its data refers to a new file, which is written slowly.
+        ControlledFiler? filer = default;
+        scope.Preparing = x =>
+        {
+            filer = new(x, ControlledFiler.IsStorageFile);
+            filer.Block();
+        };
+        control = await scope.Start(x => RegisterBoth(x, true));
+        var point = control.GetCrystal<MigrationRoot>().Data.Text;
+        Assert.Equal("Text", await point.TryGet());
+        await filer!.WriteStarted.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+
+        // The storage is examined in the meantime.
+        await scope.CleanStorages(TimeSpan.MaxValue).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        Assert.False(File.Exists(Path.Combine(scope.StorageDirectory, KeepFilename)));
+        filer.Continue(ControlledFiler.WriteMode.Write);
+        Assert.True(await point.StoreData(StoreMode.StoreOnly));
+        await scope.WaitForFiler();
+        Assert.Equal(NumberOfItems + 1, scope.GetStorageFiles().Length); // The files left by the crash have been deleted.
+        await AssertAll(control.GetCrystal<RandomRoot>().Data, 1);
+
+        void RegisterBoth(RecoveryScope.Registration registration, bool hasStorage)
+        {
+            registration.Add<RandomRoot>();
+            var configuration = scope.GetConfiguration<MigrationRoot>();
+            registration.Context.AddCrystal<MigrationRoot>(hasStorage ? configuration : configuration with { StorageConfiguration = EmptyStorageConfiguration.Default, });
         }
     }
 
@@ -607,16 +688,6 @@ public class StorageCleanupTest
         }
 
         await SetValue(GetPoint(data, id), 1);
-    }
-
-    private static StoragePoint<RandomNode> GetPoint(RandomRoot data, int id)
-        => data.Items.IdChain.FindFirst(id)!.Point;
-
-    private static async Task SetValue(StoragePoint<RandomNode> point, int value)
-    {
-        using var dataScope = await point.TryLock();
-        Assert.True(dataScope.IsValid);
-        dataScope.Data.Value = value;
     }
 
     private static async Task SetAll(RandomRoot data, int value)

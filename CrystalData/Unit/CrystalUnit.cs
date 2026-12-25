@@ -67,7 +67,6 @@ public class CrystalUnit
                 context.AddSingleton<CrystalOptions>();
                 context.AddSingleton<CrystalControl>();
                 context.AddTransient<StorageControl>();
-                context.AddTransient<StorageMap>();
                 context.AddSingleton<IStorageKey, StorageKey>();
                 context.TryAddSingleton<ICrystalDataQuery, CrystalDataQueryDefault>();
 
@@ -183,18 +182,7 @@ public class CrystalUnit
     #endregion
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="CrystalUnit"/> class. It is called by the DI container.
-    /// </summary>
-    /// <param name="unitContext">The context of the unit.</param>
-    public CrystalUnit(UnitContext unitContext)
-    {
-        this.unitContext = unitContext;
-    }
-
-    /// <summary>
     /// Gets a value indicating whether the integrality is exalted. It is always <see langword="true"/>, and has no effect.
     /// </summary>
     public bool ExaltationOfIntegrality { get; } = true; // ZenItz by Baxter.
-
-    private readonly UnitContext unitContext;
 }

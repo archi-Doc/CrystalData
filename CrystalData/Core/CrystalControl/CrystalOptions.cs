@@ -43,7 +43,7 @@ public partial record class CrystalOptions
     }
 
     /// <summary>
-    /// Gets a value indicating whether each file operation is logged, for debugging. The default is <see langword="false"/>.
+    /// Gets a value indicating whether each file operation is logged, for debugging. The default is <see langword="false"/>. Directories and buckets that cannot be used are always logged.
     /// </summary>
     public bool EnableFilerLogger { get; init; } = false;
 
@@ -66,7 +66,7 @@ public partial record class CrystalOptions
     /// Gets the maximum size of the data of storage points in memory, in bytes. The default is 500 MiB.
     /// </summary>
     /// <remarks>
-    /// Above the limit, the least recently used data is saved and removed from memory. Locked and pinned data stays, so the limit can be exceeded.
+    /// Above the limit, data that has not been used recently is saved and removed from memory. Locked and pinned data stays, so the limit can be exceeded.
     /// The limit is compared with the estimate in <see cref="StorageControl.MemoryUsage"/>. The data of crystals is not included.
     /// </remarks>
     public long MemoryUsageLimit { get; init; } = DefaultMemoryUsageLimit;
@@ -77,7 +77,7 @@ public partial record class CrystalOptions
     public int MaxConcurrentUnloads { get; init; } = 8;
 
     /// <summary>
-    /// Gets the time that <see cref="CrystalControl.StoreAndRelease(CancellationToken)"/> and <see cref="CrystalControl.StoreAndRip(CancellationToken)"/> wait for the writers of <c>RepeatableRead</c> collections. The default is 10 seconds.
+    /// Gets the time that <see cref="CrystalControl.StoreAndRelease(CancellationToken)"/> and <see cref="CrystalControl.StoreAndRip(CancellationToken)"/> wait for the writers of <c>RepeatableRead</c> collections, in crystals and in storage points. The default is 10 seconds.
     /// </summary>
     /// <remarks>
     /// After this time, the data is saved and released by force, and changes that a writer commits later are lost.
@@ -89,8 +89,8 @@ public partial record class CrystalOptions
     /// Gets the time from a change of structural data to its automatic save. The default is 1 minute.
     /// </summary>
     /// <remarks>
-    /// All changes during this time are saved together. The same time is used for <c>AddToSaveQueue()</c>, and for the next attempt after a failed save.<br/>
-    /// Without a journal, a crash can lose the changes of this time.
+    /// All changes during this time are saved together. The same time is used for <c>AddToSaveQueue()</c>, and for the next attempt after a failed save. Changes that are too large for the journal are saved within about a second.<br/>
+    /// Without a journal, a crash can lose the changes of this time. For the data of storage points, it is twice this time, because the location of a new file is saved after the file.
     /// </remarks>
     public TimeSpan SaveDelay { get; init; } = DefaultSaveDelay;
 
@@ -104,7 +104,7 @@ public partial record class CrystalOptions
     /// </summary>
     /// <remarks>
     /// It applies to configurations without their own backup. Each backup has the same relative path as the main file.
-    /// The supplement file is not included, see <see cref="BackupSupplementFile"/>.
+    /// Crystals without a file are not included. The supplement file is not included either, see <see cref="BackupSupplementFile"/>.
     /// </remarks>
     public DirectoryConfiguration? DefaultBackupDirectory { get; init; }
 

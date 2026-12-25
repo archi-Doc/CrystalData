@@ -50,6 +50,7 @@ public class UtilityTest
         Assert.False(Waypoint.TryParse(null!, out _));
         Assert.False(Waypoint.TryParse(expected.ToBase32() + "0", out _));
         Assert.False(Waypoint.TryParse(new string('!', Waypoint.LengthInBase32), out _));
+        Assert.Equal((39, 39), (Waypoint.LengthInBase32, expected.ToBase32().Length)); // The length in the README
     }
 
     [Fact]
@@ -140,6 +141,8 @@ public class UtilityTest
         Assert.True(StorageHelper.EndsWithSlashInsensitive("root\\folder/file", "folder\\file"));
         Assert.False(StorageHelper.EndsWithSlashInsensitive("file", "folder/file"));
         Assert.False(StorageHelper.EndsWithSlashInsensitive("root/file", "root/other"));
+        Assert.False(StorageHelper.EndsWithSlashInsensitive("root/file", "root-file"));
+        Assert.False(StorageHelper.EndsWithSlashInsensitive("root-file", "root/file"));
         Assert.True(StorageHelper.EndsWithSlashOrBackslash("root/"));
         Assert.True(StorageHelper.IsSeparator(':'));
         Assert.False(StorageHelper.IsSeparator('|'));
@@ -195,20 +198,72 @@ public class UtilityTest
         Assert.True(restored.TryGet(5, out _));
     }
 
+    [Fact]
+    public void MonoDataUpdatesAnEntryWithoutAllocation()
+    {
+        var data = new MonoData<int, int>(2);
+        data.Set(1, 0);
+        data.Set(2, 2);
+        data.Set(1, 1);
+        Assert.True(data.TryGet(1, out _));
+
+        var allocated = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 100; i++)
+        {
+            data.Set(1, i);
+        }
+
+        Assert.Equal(allocated, GC.GetAllocatedBytesForCurrentThread());
+
+        data.Set(3, 3); // Removes the oldest entry, which is not the updated one.
+        Assert.False(data.TryGet(2, out _));
+        Assert.True(data.TryGet(1, out var updated));
+        Assert.Equal(99, updated);
+    }
+
+    [Fact]
+    public void MonoDataIsCloned()
+    {
+        var data = new MonoData<int, string>(2);
+        data.Set(1, "one");
+        data.Set(2, "two");
+        var clone = TinyhandSerializer.Clone(data)!;
+        Assert.Equal((2, 2), (clone.Capacity, clone.Count));
+        clone.Set(3, "three"); // Removes the oldest entry.
+        Assert.False(clone.TryGet(1, out _));
+        Assert.True(clone.TryGet(2, out var two));
+        Assert.Equal("two", two);
+        Assert.True(data.TryGet(1, out _));
+        Assert.False(data.TryGet(3, out _));
+
+        var container = new MonoDataContainer { Value = 42, };
+        container.Data.Set(1, "one");
+        var clonedContainer = TinyhandSerializer.CloneObject(container)!;
+        Assert.Equal((42, 1), (clonedContainer.Value, clonedContainer.Data.Capacity));
+        Assert.True(clonedContainer.Data.TryGet(1, out var one));
+        Assert.Equal("one", one);
+        Assert.Null(TinyhandSerializer.Clone<MonoData<int, string>>(null));
+    }
+
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void MonoDataDeserializationKeepsFollowingDataAligned(bool valid)
+    [InlineData(true, 2, 3)]
+    [InlineData(false, -1, 3)]
+    [InlineData(false, 2, 1)]
+    public void MonoDataDeserializationKeepsFollowingDataAligned(bool valid, int capacity, int itemLength)
     {
         var writer = TinyhandWriter.CreateFromBytePool();
         writer.WriteArrayHeader(2); // MonoDataContainer
         writer.WriteArrayHeader(3); // MonoData with an unknown element
-        writer.Write(valid ? 2 : -1); // Capacity
+        writer.Write(capacity);
         writer.WriteArrayHeader(1);
-        writer.WriteArrayHeader(3); // Item with an unknown element
+        writer.WriteArrayHeader(itemLength); // Item with an unknown element, or without a value
         writer.Write(1);
-        writer.Write("one");
-        writer.Write("unknown");
+        if (itemLength == 3)
+        {
+            writer.Write("one");
+            writer.Write("unknown");
+        }
+
         writer.Write("unknown");
         writer.Write(42); // Value
         var bytes = writer.FlushAndGetArray();
@@ -229,5 +284,6 @@ public class UtilityTest
         Assert.Equal(typeof(EmptyStorage), persistable.DataType);
         Assert.Equal(CrystalResult.Success, await persistable.StoreData(cancellationToken: TestContext.Current.CancellationToken));
         Assert.True(await persistable.TestJournal());
+        ((IStorage)persistable).Dump(); // Nothing is written.
     }
 }

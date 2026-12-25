@@ -5,7 +5,7 @@ using Tinyhand.IO;
 namespace CrystalData.Journal;
 
 /// <summary>
-/// A journal that records nothing, which is used for <see cref="EmptyJournalConfiguration"/>.
+/// A journal that records nothing. Without a journal, <see cref="CrystalControl.Journal"/> is <see langword="null"/>, not this object.
 /// </summary>
 public class EmptyJournal : IJournal
 {

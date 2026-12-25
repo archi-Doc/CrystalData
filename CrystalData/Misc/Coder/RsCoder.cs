@@ -1,8 +1,6 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using System;
 using System.Buffers;
-using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.Arm;
@@ -56,6 +54,9 @@ public sealed class RsCoder
     // in L1 while every data shard contributes to it, and the source blocks of all
     // data shards stay in L1/L2 across the parity rows.
     private const int BlockSize = 4096;
+
+    // The block size for decoding. Shards that are shorter than two blocks are not divided.
+    private const int DecodeBlockSize = 16384;
 
     // Generator matrix rows used to produce parity shards.
     private readonly byte[] parityRows;
@@ -400,46 +401,55 @@ public sealed class RsCoder
             fixed (byte* pMultiply = GaloisField.Tables)
             fixed (byte* pNibbles = GaloisField.NibbleTables)
             {
-                for (var dataIndex = 0; dataIndex < usedDataShards; dataIndex++)
+                // The sources are read in blocks, so that they stay in the cache while all missing shards are reconstructed.
+                var blockSize = shardLength < DecodeBlockSize * 2 ? shardLength : DecodeBlockSize;
+                for (var blockStart = 0; blockStart < shardLength; blockStart += blockSize)
                 {
-                    var outputOffset = dataIndex * shardLength;
-                    var outputLength = Math.Min(shardLength, dataLength - outputOffset);
-                    var output = pDestination + outputOffset;
-
-                    // Copy an available systematic shard directly.
-                    if (shardAvailable[dataIndex])
+                    for (var dataIndex = 0; dataIndex < usedDataShards; dataIndex++)
                     {
-                        var source = pShards + outputOffset;
-                        new ReadOnlySpan<byte>(source, outputLength).CopyTo(new Span<byte>(output, outputLength));
-                        continue;
-                    }
+                        var outputOffset = (dataIndex * shardLength) + blockStart;
+                        var blockLength = Math.Min(Math.Min(blockSize, shardLength - blockStart), dataLength - outputOffset);
+                        if (blockLength <= 0)
+                        {// The last shard contains padding.
+                            break;
+                        }
 
-                    // Reconstruct a missing data shard from the selected shards.
-                    var inverseRow = pMatrix + (dataIndex * matrixWidth) + dataCount;
-                    var initialized = false;
-                    for (var selectedIndex = 0; selectedIndex < dataCount; selectedIndex++)
-                    {
-                        var coefficient = inverseRow[selectedIndex];
-                        if (coefficient == 0)
+                        var output = pDestination + outputOffset;
+
+                        // Copy an available systematic shard directly.
+                        if (shardAvailable[dataIndex])
                         {
+                            new ReadOnlySpan<byte>(pShards + outputOffset, blockLength).CopyTo(new Span<byte>(output, blockLength));
                             continue;
                         }
 
-                        var source = pShards + (pSelected[selectedIndex] * shardLength);
+                        // Reconstruct a missing data shard from the selected shards.
+                        var inverseRow = pMatrix + (dataIndex * matrixWidth) + dataCount;
+                        var initialized = false;
+                        for (var selectedIndex = 0; selectedIndex < dataCount; selectedIndex++)
+                        {
+                            var coefficient = inverseRow[selectedIndex];
+                            if (coefficient == 0)
+                            {
+                                continue;
+                            }
+
+                            var source = pShards + (pSelected[selectedIndex] * shardLength) + blockStart;
+                            if (!initialized)
+                            {
+                                MultiplyCopy(output, source, blockLength, coefficient, pMultiply, pNibbles);
+                                initialized = true;
+                            }
+                            else
+                            {
+                                XorMultiply(output, source, blockLength, coefficient, pMultiply, pNibbles);
+                            }
+                        }
+
                         if (!initialized)
                         {
-                            MultiplyCopy(output, source, outputLength, coefficient, pMultiply, pNibbles);
-                            initialized = true;
+                            new Span<byte>(output, blockLength).Clear();
                         }
-                        else
-                        {
-                            XorMultiply(output, source, outputLength, coefficient, pMultiply, pNibbles);
-                        }
-                    }
-
-                    if (!initialized)
-                    {
-                        new Span<byte>(output, outputLength).Clear();
                     }
                 }
             }

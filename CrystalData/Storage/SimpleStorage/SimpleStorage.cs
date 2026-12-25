@@ -3,9 +3,11 @@
 using System.Runtime.CompilerServices;
 using Arc;
 using CrystalData.Filer;
+using CrystalData.Internal;
 using CrystalData.Journal;
 
 #pragma warning disable SA1124 // Do not use regions
+#pragma warning disable SA1202
 #pragma warning disable SA1204
 
 namespace CrystalData.Storage;
@@ -43,6 +45,7 @@ internal partial class SimpleStorage : IStorage
     private IFiler? backupFiler;
     private TimeSpan timeout;
     private bool prepared;
+    private bool requiresSnapshots; // Lock:prepareLock Whether the snapshots of the metadata were deleted with the directory.
 
     public int NumberOfHistoryFiles { get; private set; }
 
@@ -75,7 +78,7 @@ internal partial class SimpleStorage : IStorage
         using var prepareScope = await this.prepareLock.EnterScopeAsync().ConfigureAwait(false);
         if (this.prepared)
         {
-            return CrystalResult.Success;
+            return this.requiresSnapshots ? await this.StoreSnapshots().ConfigureAwait(false) : CrystalResult.Success;
         }
 
         CrystalResult result;
@@ -128,6 +131,7 @@ internal partial class SimpleStorage : IStorage
                 RequiredForLoading = true,
             });
 
+            ((ICrystalInternal)this.storageCrystal).SetStorage(this);
             ((CrystalObjectBase)this.storageCrystal).DataLossHandler = this.KeepUnlistedFiles;
         }
 
@@ -161,8 +165,17 @@ internal partial class SimpleStorage : IStorage
         }
 
         // The locations of new files may only be recorded in the journal, which requires snapshots.
-        await ((CrystalObjectBase)this.storageCrystal).WaitForFirstSnapshot().ConfigureAwait(false);
-        await ((CrystalObjectBase)this.mapCrystal).WaitForFirstSnapshot().ConfigureAwait(false);
+        foreach (var x in (ICrystal[])[this.storageCrystal, this.mapCrystal,])
+        {
+            if (!await ((CrystalObjectBase)x).WaitForFirstSnapshot().ConfigureAwait(false))
+            {// Try again. The storage must not be used without the snapshot, since the files could not be found after a crash.
+                result = await x.StoreData(StoreMode.StoreOnly, default).ConfigureAwait(false);
+                if (result.IsFailure())
+                {
+                    return result;
+                }
+            }
+        }
 
         this.storageMap = this.mapCrystal.Data;
         this.storageMap.Enable(this.crystalControl.StorageControl, (CrystalObjectBase)this.mapCrystal, this);
@@ -170,8 +183,9 @@ internal partial class SimpleStorage : IStorage
         this.crystalControl.AddReplayTarget((ICrystalInternal)this.mapCrystal, this.storageMap);
         if (!this.crystalControl.CrystalSupplement.IsRip)
         {
-            if (this.crystalControl.Journal is SimpleJournal { HasNoBooks: true, })
-            {// The changes after the metadata was saved have been lost. If only some files of the journal have been lost, this is found when it is applied.
+            if (this.crystalControl.Journal is SimpleJournal { HasNoBooks: true, } &&
+                (this.storageCrystal.Data.Count > 0 || this.storageMap.StorageObjects.Count > 0))
+            {// The changes after the metadata was saved have been lost, unless the metadata is empty: then, the first process ended before the journal was saved. If only some files have been lost, this is found when the journal is applied, except for the latest ones: this looks like a crash before the journal was saved.
                 await this.KeepUnlistedFiles().ConfigureAwait(false);
             }
 
@@ -225,11 +239,10 @@ internal partial class SimpleStorage : IStorage
         var file = this.PutFile(this.storageData, FileIdToFile(fileId), dataToBeShared.Memory.Length);
         fileId = FileToFileId(file);
 
-        var path = this.FileToPath(file);
-        var result = this.mainFiler.WriteAndForget(this.MainFile(path), 0, dataToBeShared);
+        var result = this.mainFiler.WriteAndForget(FileToPath(this.directory, file), 0, dataToBeShared);
         if (this.backupFiler is not null)
         {
-            this.backupFiler.WriteAndForget(this.BackupFile(path), 0, dataToBeShared);
+            this.backupFiler.WriteAndForget(FileToPath(this.backupDirectory, file), 0, dataToBeShared);
         }
 
         return result;
@@ -283,12 +296,11 @@ internal partial class SimpleStorage : IStorage
             return Task.FromResult(CrystalResult.NotFound);
         }
 
-        var path = this.FileToPath(file);
         fileId = 0;
-        var task = this.mainFiler.DeleteAsync(this.MainFile(path), this.timeout);
+        var task = this.mainFiler.DeleteAsync(FileToPath(this.directory, file), this.timeout);
         if (this.backupFiler is not null)
         {
-            return CompleteOperations(task, this.backupFiler.DeleteAsync(this.BackupFile(path), this.timeout));
+            return CompleteOperations(task, this.backupFiler.DeleteAsync(FileToPath(this.backupDirectory, file), this.timeout));
         }
 
         return task;
@@ -309,7 +321,7 @@ internal partial class SimpleStorage : IStorage
             return Task.FromResult(new CrystalMemoryOwnerResult(CrystalResult.NotFound));
         }
 
-        return this.ReadFile(this.mainFiler, file, size, default);
+        return this.ReadFile(this.mainFiler, file, size, default).AsTask();
     }
 
     Task<CrystalMemoryOwnerResult> IStorage.GetObjectAsync(ulong fileId, ulong hash)
@@ -330,7 +342,7 @@ internal partial class SimpleStorage : IStorage
             size = -1;
         }
 
-        return this.ReadFile(this.mainFiler, file, size, hash);
+        return this.ReadFile(this.mainFiler, file, size, hash).AsTask();
     }
 
     Task<CrystalResult> IStorage.PutAsync(ref ulong fileId, BytePool.RentedReadOnlyMemory dataToBeShared)
@@ -342,24 +354,47 @@ internal partial class SimpleStorage : IStorage
 
         var file = this.PutFile(this.storageData, FileIdToFile(fileId), dataToBeShared.Memory.Length);
         fileId = FileToFileId(file);
-
-        var path = this.FileToPath(file);
-        var task = this.mainFiler.WriteAsync(this.MainFile(path), 0, dataToBeShared, this.timeout);
-        if (this.backupFiler is not null)
-        {
-            return CompleteOperations(task, this.backupFiler.WriteAsync(this.BackupFile(path), 0, dataToBeShared, this.timeout));
-        }
-
+        var task = this.WriteFile(this.mainFiler, file, dataToBeShared);
+        this.DeleteUnlistedFile(this.mainFiler, file); // Another thread may have deleted the file before the write operation was added to the queue.
         return task;
     }
 
-    async Task<CrystalResult> IStorage.DeleteStorageAsync()
+    Task<CrystalResult> IStorage.PutObjectAsync(out ulong fileId, BytePool.RentedReadOnlyMemory dataToBeShared)
+    {
+        if (this.mainFiler == null || this.storageData == null)
+        {
+            fileId = 0;
+            return Task.FromResult(CrystalResult.NotPrepared);
+        }
+
+        var file = this.storageData.AddPendingFile(dataToBeShared.Memory.Length); // It is not listed before it is used by the storage object. Otherwise, a crash would leave a listed file that nothing uses, and it would never be deleted.
+        this.AddNewFile(file);
+        fileId = FileToFileId(file);
+        return this.WriteFile(this.mainFiler, file, dataToBeShared);
+    }
+
+    bool IStorage.HasFile(ulong fileId)
+        => this.storageData?.TryGetValue(FileIdToFile(fileId), out _) == true;
+
+    void IStorage.CommitFile(ulong fileId)
+        => this.storageData?.Commit(FileIdToFile(fileId));
+
+    Task<CrystalResult> IStorage.DeleteStorageAsync()
+        => this.DeleteStorage([]);
+
+    /// <summary>
+    /// Deletes the whole storage directory and its backup. Other crystals can continue to use the storage: their data in memory is saved again.
+    /// </summary>
+    /// <param name="deletedObjects">The storage objects of the deleted crystal. Their data is not saved again.</param>
+    /// <returns><see cref="CrystalResult.Success"/>, or the reason of the failure.</returns>
+    internal async Task<CrystalResult> DeleteStorage(List<StorageObject> deletedObjects)
     {
         if (this.mainFiler == null)
         {
             return CrystalResult.NotPrepared;
         }
 
+        using var prepareScope = await this.prepareLock.EnterScopeAsync().ConfigureAwait(false);
         this.keepsUnlistedFiles = true; // The directory is no longer examined.
         using (this.obsoleteLock.EnterScope())
         {
@@ -394,10 +429,20 @@ internal partial class SimpleStorage : IStorage
         return await this.mainFiler.DeleteDirectoryAsync(this.directory, false).ConfigureAwait(false);*/
 
         // Method 2: Delete the Storage folder entirely.
-        var task = this.mainFiler.DeleteDirectoryAsync(this.directory, true);
-        return this.backupFiler is null
+        var isShared = this.crystalControl.ContainsOtherFiles(this.directory); // The default backup of a shared directory is shared, too.
+        var task = this.DeleteDirectory(this.mainFiler, this.directory, isShared);
+        var result = this.backupFiler is null
             ? await task.ConfigureAwait(false)
-            : await CompleteOperations(task, this.backupFiler.DeleteDirectoryAsync(this.backupDirectory, true)).ConfigureAwait(false);
+            : await CompleteOperations(task, this.DeleteDirectory(this.backupFiler, this.backupDirectory, isShared || this.crystalControl.ContainsOtherFiles(this.backupDirectory))).ConfigureAwait(false);
+        if (result.IsFailure())
+        {
+            return result;
+        }
+
+        // The snapshots of the metadata have been deleted.
+        await this.crystalControl.DiscardRecords((this.storageCrystal as ICrystalInternal)?.Waypoint.Plane ?? 0).ConfigureAwait(false);
+        await this.crystalControl.DiscardRecords((this.mapCrystal as ICrystalInternal)?.Waypoint.Plane ?? 0).ConfigureAwait(false);
+        return this.prepared ? await this.ResetMetadata(deletedObjects).ConfigureAwait(false) : result;
     }
 
     ulong IStorage.ReserveFile(int size)
@@ -535,6 +580,53 @@ internal partial class SimpleStorage : IStorage
         return result.IsSuccess() ? await this.crystalControl.ReplayLoadedCrystal(mapCrystal).ConfigureAwait(false) : result;
     }
 
+    /// <summary>
+    /// Makes the metadata match the directory that has been deleted. Otherwise, new changes would be recorded for snapshots that do not exist, and the deleted files would be regarded as lost.
+    /// </summary>
+    private async Task<CrystalResult> ResetMetadata(List<StorageObject> deletedObjects)
+    {// Lock:prepareLock
+        var isUsed = this.crystalControl.IsStorageUsed(this);
+        this.storageData?.Clear();
+        this.storageMap.StorageControl.RemoveStorageFiles(this.storageMap, isUsed ? deletedObjects : null);
+        this.keepsUnlistedFiles = false; // The directory does not contain unlisted files any more.
+        this.requiresSnapshots = true;
+        foreach (var x in (ICrystal?[])[this.storageCrystal, this.mapCrystal,])
+        {// Snapshots that were being written may have created the directory again.
+            var result = await ((ICrystalInternal)x!).DeleteSnapshots().ConfigureAwait(false);
+            if (result.IsFailure())
+            {
+                return result;
+            }
+        }
+
+        if (!isUsed)
+        {// The directory is created again when another crystal uses the storage.
+            return CrystalResult.Success;
+        }
+
+        await this.storageMap.StorageControl.StoreObjects(this.storageMap).ConfigureAwait(false); // The snapshots are saved with the new files, since changes cannot be applied without them.
+        return await this.StoreSnapshots().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Saves new snapshots of the metadata, which are the base of the changes in the journal.
+    /// </summary>
+    private async Task<CrystalResult> StoreSnapshots()
+    {// Lock:prepareLock
+        foreach (var x in (ICrystal?[])[this.storageCrystal, this.mapCrystal,])
+        {
+            ((ICrystalInternal)x!).RequestSave(true);
+            var result = await x.StoreData(StoreMode.StoreOnly, default).ConfigureAwait(false);
+            if (result.IsFailure())
+            {
+                return result;
+            }
+        }
+
+        this.requiresSnapshots = false;
+        return CrystalResult.Success;
+    }
+
     #region Helper
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -575,34 +667,53 @@ internal partial class SimpleStorage : IStorage
     {
         var previousFile = file;
         storageData.Put(ref file, size);
-        if (file != previousFile && this.crystalControl.Journal is null)
+        if (file != previousFile)
+        {
+            this.AddNewFile(file);
+        }
+
+        return file;
+    }
+
+    private void AddNewFile(uint file)
+    {
+        if (this.crystalControl.Journal is null)
         {
             using (this.obsoleteLock.EnterScope())
             {
                 this.newFiles.Add(file);
             }
         }
-
-        return file;
     }
 
-    private async Task<CrystalMemoryOwnerResult> ReadFile(IFiler filer, uint file, int size, ulong? hash)
+    private Task<CrystalResult> WriteFile(IFiler filer, uint file, BytePool.RentedReadOnlyMemory dataToBeShared)
     {
-        var path = this.FileToPath(file);
-        var result = CheckHash(await filer.ReadAsync(this.MainFile(path), 0, size, this.timeout).ConfigureAwait(false), hash);
+        var task = filer.WriteAsync(FileToPath(this.directory, file), 0, dataToBeShared, this.timeout);
+        if (this.backupFiler is not null)
+        {
+            return CompleteOperations(task, this.backupFiler.WriteAsync(FileToPath(this.backupDirectory, file), 0, dataToBeShared, this.timeout));
+        }
+
+        return task;
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<CrystalMemoryOwnerResult> ReadFile(IFiler filer, uint file, int size, ulong? hash)
+    {
+        var result = CheckHash(await filer.ReadAsync(FileToPath(this.directory, file), 0, size, this.timeout).ConfigureAwait(false), hash);
         if (result.IsSuccess || this.backupFiler is null)
         {
             return result;
         }
 
-        var backupResult = CheckHash(await this.backupFiler.ReadAsync(this.BackupFile(path), 0, size, this.timeout).ConfigureAwait(false), hash);
+        var backupResult = CheckHash(await this.backupFiler.ReadAsync(FileToPath(this.backupDirectory, file), 0, size, this.timeout).ConfigureAwait(false), hash);
         if (result.Result.IsUnreadable())
         {// The main file may still exist.
             return backupResult.IsSuccess ? backupResult : result;
         }
         else if (backupResult.IsSuccess)
         {// Restore the main file.
-            filer.WriteAndForget(this.MainFile(path), 0, backupResult.Data);
+            filer.WriteAndForget(FileToPath(this.directory, file), 0, backupResult.Data);
         }
 
         return backupResult;
@@ -618,31 +729,97 @@ internal partial class SimpleStorage : IStorage
 
     private CrystalResult DeleteFile(IFiler filer, uint file)
     {
-        var path = this.FileToPath(file);
-        var result = filer.DeleteAndForget(this.MainFile(path));
-        this.backupFiler?.DeleteAndForget(this.BackupFile(path));
+        var result = filer.DeleteAndForget(FileToPath(this.directory, file));
+        this.backupFiler?.DeleteAndForget(FileToPath(this.backupDirectory, file));
         return result;
     }
 
-    private string FileToPath(uint file)
+    /// <summary>
+    /// Deletes the directory of the storage or its backup.
+    /// </summary>
+    /// <param name="filer">The filer of the directory.</param>
+    /// <param name="directory">The path, which is empty or ends with a separator.</param>
+    /// <param name="isShared"><see langword="true"/> to delete only the files of the storage, since the directory also contains other files (e.g. an empty path).</param>
+    /// <returns><see cref="CrystalResult.Success"/>, or the reason of the first failure.</returns>
+    private async Task<CrystalResult> DeleteDirectory(IFiler filer, string directory, bool isShared)
     {
-        Span<char> c = stackalloc char[9];
-        var n = 0;
+        if (!isShared)
+        {
+            return await filer.DeleteDirectoryAsync(directory, true).ConfigureAwait(false);
+        }
 
-        c[n++] = UInt32ToChar(file >> 28);
-        c[n++] = UInt32ToChar(file >> 24);
+        await filer.FlushAsync(false).ConfigureAwait(false); // List the files that are being written, too.
+        var (result, list) = await filer.TryListAsync(directory).ConfigureAwait(false);
+        var tasks = new List<Task<CrystalResult>>();
+        var directories = new List<string>();
+        foreach (var x in list)
+        {
+            if (x.IsFile)
+            {
+                var name = StorageHelper.PathToDirectoryAndFile(x.Path).File;
+                if (this.IsMetadata(name))
+                {
+                    tasks.Add(filer.DeleteAsync(directory + name));
+                }
+            }
+            else if (TryParseName(x.Path, DirectoryNameLength, out var number))
+            {
+                if (await this.ListFiles(filer, directory, (int)number).ConfigureAwait(false) is not { } files)
+                {
+                    result = CrystalResult.FileOperationError;
+                    continue;
+                }
 
-        c[n++] = '/';
+                directories.Add($"{directory}{number:x2}/");
+                foreach (var file in files.Keys)
+                {
+                    tasks.Add(filer.DeleteAsync(FileToPath(directory, file)));
+                }
+            }
+        }
 
-        c[n++] = UInt32ToChar(file >> 20);
-        c[n++] = UInt32ToChar(file >> 16);
-        c[n++] = UInt32ToChar(file >> 12);
-        c[n++] = UInt32ToChar(file >> 8);
-        c[n++] = UInt32ToChar(file >> 4);
-        c[n++] = UInt32ToChar(file);
+        foreach (var x in await Task.WhenAll(tasks).ConfigureAwait(false))
+        {
+            result = result.IsSuccess() ? x : result;
+        }
 
-        return c.ToString();
+        foreach (var x in directories)
+        {// Fails if there are other files.
+            await filer.DeleteDirectoryAsync(x, false).ConfigureAwait(false);
+        }
+
+        return result;
     }
+
+    /// <summary>
+    /// Determines whether a file name is that of a snapshot of the metadata (e.g. Map.waypoint.th), or <see cref="KeepFilename"/>.
+    /// </summary>
+    private bool IsMetadata(string name)
+    {
+        var parts = name.Split('.');
+        return name == KeepFilename ||
+            (parts.Length == 3 && parts[0] is Filename or StorageMap.FileName && Waypoint.TryParse(parts[1], out _) &&
+            name.EndsWith(this.crystalControl.Options.DefaultSaveFormat.ToExtension(), StringComparison.Ordinal));
+    }
+
+    private static string FileToPath(string directory, uint file)
+        => string.Create(directory.Length + 9, (directory, file), static (c, x) =>
+        {
+            var n = x.directory.Length;
+            x.directory.CopyTo(c);
+
+            c[n++] = UInt32ToChar(x.file >> 28);
+            c[n++] = UInt32ToChar(x.file >> 24);
+
+            c[n++] = '/';
+
+            c[n++] = UInt32ToChar(x.file >> 20);
+            c[n++] = UInt32ToChar(x.file >> 16);
+            c[n++] = UInt32ToChar(x.file >> 12);
+            c[n++] = UInt32ToChar(x.file >> 8);
+            c[n++] = UInt32ToChar(x.file >> 4);
+            c[n++] = UInt32ToChar(x.file);
+        });
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static char UInt32ToChar(uint x)

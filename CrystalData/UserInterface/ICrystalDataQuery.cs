@@ -7,7 +7,7 @@ namespace CrystalData.UserInterface;
 /// </summary>
 /// <remarks>
 /// The default implementation asks on the console. To use your own, register it: <c>context.AddSingleton&lt;ICrystalDataQuery, MyQuery&gt;()</c>.<br/>
-/// With <c>useQuery: false</c>, this interface is not used: loading continues, and a newer backup is loaded.
+/// With <c>useQuery: false</c>, this interface is not used: loading continues if there is no valid data, fails if a file cannot be read, and a newer backup is loaded.
 /// </remarks>
 public interface ICrystalDataQuery
 {
@@ -18,7 +18,7 @@ public interface ICrystalDataQuery
     /// <param name="result">The reason, for example <see cref="CrystalResult.FileOperationError"/>, <see cref="CrystalResult.NotFound"/>, or <see cref="CrystalResult.CorruptedData"/>.</param>
     /// <returns>
     /// <see cref="AbortOrContinue.Abort"/> to let <c>PrepareAndLoad</c> return <paramref name="result"/>;
-    /// <see cref="AbortOrContinue.Continue"/> to create new data with default values, which <b>replaces the old data</b>.
+    /// <see cref="AbortOrContinue.Continue"/> to use an older snapshot if there is one, or to create new data with default values, which <b>replaces the old data</b>.
     /// </returns>
     Task<AbortOrContinue> FailedToLoad(FileConfiguration configuration, CrystalResult result);
 

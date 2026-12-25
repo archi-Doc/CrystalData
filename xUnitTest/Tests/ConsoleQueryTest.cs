@@ -40,6 +40,15 @@ public sealed class ConsoleQueryTest : IDisposable
     }
 
     [Fact]
+    public async Task ConsoleThatCannotBeReadGivesNoAnswer()
+    {
+        var reader = new StringReader("y");
+        reader.Dispose();
+        Console.SetIn(reader);
+        Assert.Equal(YesOrNo.Invalid, await GetQuery().LoadBackup("path"));
+    }
+
+    [Fact]
     public async Task LongAnswerIsRejected()
     {
         Console.SetIn(new StringReader(new string(' ', 100_000) + "y" + new string(' ', 100_000)));

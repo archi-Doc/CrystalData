@@ -92,6 +92,8 @@ public sealed record class FilerWork : ReusableTaskJob, IEquatable<FilerWork>
 
     internal FilerWork? NextWork { get; set; }
 
+    internal List<FilerBase.Flush>? Flushes { get; set; } // The flushes that wait for this operation.
+
     internal bool IsQueued { get; set; }
 
     /// <summary>
@@ -186,6 +188,7 @@ public sealed record class FilerWork : ReusableTaskJob, IEquatable<FilerWork>
         this.OutputObject = null;
         this.QueuePath = string.Empty;
         this.NextWork = null;
+        this.Flushes = null;
         this.IsQueued = false;
     }
 }

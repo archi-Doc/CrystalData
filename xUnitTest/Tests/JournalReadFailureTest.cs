@@ -6,6 +6,7 @@ using CrystalData.Journal;
 using Tinyhand;
 using ValueLink;
 using Xunit;
+using static xUnitTest.TestHelper;
 
 namespace xUnitTest.CrystalDataTest;
 
@@ -35,10 +36,11 @@ public class JournalReadFailureTest
     public async Task ChangesAreKeptWhenTheStartFails(string action, int lockedFile, bool isPartial)
     {
         await using var scope = CreateScope(isPartial);
-        var control = await scope.Start(Register);
+        var control = await scope.Start(Register, false); // If the data has been saved before control.Store(), the first file is not necessary.
+        await control.Store(TestContext.Current.CancellationToken); // The same applies if the next Store() has to wait for the first snapshot, and saves the crystal after the storage point.
         await Change(control.GetCrystal<RandomRoot>().Data, 0, 1);
-        control.GetCrystal<RecoveryData2>().Data.Value = 1;
         await control.Store(TestContext.Current.CancellationToken);
+        control.GetCrystal<RecoveryData2>().Data.Value = 1; // Otherwise, the first file is only necessary if a storage point is saved after the snapshot that contains it.
         var files = await AddFiles(scope, control.GetCrystal<RandomRoot>().Data);
         await scope.Crash();
 
@@ -138,6 +140,7 @@ public class JournalReadFailureTest
         await using var scope = CreateScope(isPartial);
         var control = await scope.Start(x => x.Add<RecoveryData2>());
         var crystal = Create(control);
+        await scope.StopBackgroundTask(); // Otherwise, the first file is not necessary if the data is saved before Store().
         await Change(crystal.Data, 0, 1);
         await control.Store(TestContext.Current.CancellationToken);
         var files = await AddFiles(scope, crystal.Data);
@@ -222,6 +225,7 @@ public class JournalReadFailureTest
         await using var scope = new RecoveryScope { JournalCapacity = 0, };
         var control = await scope.Start(x => x.Add<RecoveryData2>());
         var crystal = Create();
+        await scope.StopBackgroundTask(); // Otherwise, the first file is not necessary if the data is saved before Store().
         await Change(crystal.Data, 0, 1);
         await control.Store(TestContext.Current.CancellationToken);
         var files = await AddFiles(scope, crystal.Data);
@@ -239,10 +243,10 @@ public class JournalReadFailureTest
             Assert.Equal(CrystalResult.FileOperationError, await Create().PrepareAndLoad(false));
         }
 
-        // The files are still necessary, but not any more when another object has been created for the same data.
+        // The files are still necessary, but not any more when another object has been created for the same data. The first change was saved by Store(), so its file is only necessary until the background task has saved the metadata of the storage.
         await scope.LimitJournal();
         await scope.WaitForFiler();
-        Assert.All(files, x => Assert.True(File.Exists(x)));
+        Assert.All(files.Skip(1), x => Assert.True(File.Exists(x)));
         crystal = Create();
         await AssertData(crystal.Data, NumberOfChanges);
         await control.Store(TestContext.Current.CancellationToken);
@@ -422,7 +426,7 @@ public class JournalReadFailureTest
     public async Task FileThatCanNeverBeReadCanBeDeleted(bool isRestarted)
     {
         await using var scope = new RecoveryScope();
-        var control = await scope.Start(x => x.Add<RandomRoot>());
+        var control = await scope.Start(x => x.Add<RandomRoot>(), false); // Otherwise, the first file is not necessary if the data is saved before Store().
         await Change(control.GetCrystal<RandomRoot>().Data, 0, 1);
         await control.Store(TestContext.Current.CancellationToken);
         var files = await AddFiles(scope, control.GetCrystal<RandomRoot>().Data);
@@ -434,17 +438,18 @@ public class JournalReadFailureTest
 
         File.Delete(files[3]);
         if (isRestarted)
-        {// The files before the deleted one do not belong to the journal any more.
+        {
             await scope.Crash();
             control = await scope.Start(x => x.Add<RandomRoot>());
-            await AssertData(control.GetCrystal<RandomRoot>().Data, 1);
         }
         else
         {
             control = scope.Control;
             Assert.Equal(CrystalResult.Success, await control.PrepareAndLoad(false));
-            await AssertData(control.GetCrystal<RandomRoot>().Data, 3);
         }
+
+        // The changes in the files before the deleted one are applied.
+        await AssertData(control.GetCrystal<RandomRoot>().Data, 3);
     }
 
     [Theory]
@@ -477,19 +482,31 @@ public class JournalReadFailureTest
         await AssertData(scope.Control.GetCrystal<RandomRoot>().Data, NumberOfChanges);
     }
 
-    [Fact]
-    public async Task ChangesAfterADamagedFileAreRecovered()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChangesAfterADamagedFileAreRecovered(bool isMissing)
     {
         await using var scope = new RecoveryScope();
-        var control = await scope.Start(x => x.Add<RandomRoot>());
+        var control = await scope.Start(x => x.Add<RandomRoot>(), false); // Otherwise, the first file is not necessary if the data is saved before Store().
+        await Change(control.GetCrystal<RandomRoot>().Data, 0, 1);
         await control.Store(TestContext.Current.CancellationToken);
         var files = await AddFiles(scope, control.GetCrystal<RandomRoot>().Data);
         await scope.Crash();
 
-        // The changes from the damaged file on are lost.
-        Damage(files[2]);
+        // The changes from the damaged or missing file on are lost. The changes before it are applied.
+        if (isMissing)
+        {
+            File.Delete(files[2]);
+        }
+        else
+        {
+            Damage(files[2]);
+        }
+
         control = await scope.Start(x => x.Add<RandomRoot>());
-        await AssertData(control.GetCrystal<RandomRoot>().Data, 2);
+        const int count = 2;
+        await AssertData(control.GetCrystal<RandomRoot>().Data, count);
 
         // New changes must not depend on the damaged file.
         var time = control.SystemTimeInSeconds;
@@ -498,7 +515,7 @@ public class JournalReadFailureTest
             await Task.Delay(20, TestContext.Current.CancellationToken);
         }
 
-        await Change(control.GetCrystal<RandomRoot>().Data, 2, 4);
+        await Change(control.GetCrystal<RandomRoot>().Data, count, 4);
         await scope.Crash();
         control = await scope.Start(x => x.Add<RandomRoot>());
         await AssertData(control.GetCrystal<RandomRoot>().Data, 4);
@@ -524,6 +541,7 @@ public class JournalReadFailureTest
         control.GetCrystal<RecoveryData>().Data.Second = 3;
         await Change(data, 2, 3);
         Assert.True(await data.Point.StoreData(StoreMode.StoreOnly));
+        await Change(data, 3, 4);
         await scope.Crash();
 
         Damage(damagedFile);
@@ -532,13 +550,72 @@ public class JournalReadFailureTest
         data = control.GetCrystal<RandomRoot>().Data;
         Assert.Equal(1, data.Value); // The later changes depend on the lost ones.
         var node = await data.Point.TryGet();
-        Assert.Equal(3, node?.Value); // The storage file was saved after the lost changes.
-        Assert.Equal(3, node?.Items.Count);
+        Assert.Equal(4, node?.Value); // The storage file was saved after the lost changes, so the following ones can be applied to it.
+        Assert.Equal(4, node?.Items.Count);
 
         static void Register(RecoveryScope.Registration registration)
         {
             registration.Add<RandomRoot>();
             registration.Add<RecoveryData>();
+        }
+    }
+
+    [Fact]
+    public async Task ChangeDuringTheSaveIsRecoveredAfterADamagedFile()
+    {
+        await using var scope = new RecoveryScope();
+        var control = await scope.Start(x => x.Add<CallbackRoot>());
+        var point = control.GetCrystal<CallbackRoot>().Data.Point;
+        CallbackData data;
+        using (var dataScope = await point.TryLock())
+        {
+            Assert.True(dataScope.IsValid);
+            data = dataScope.Data;
+            data.Value = 1;
+        }
+
+        await control.Store(TestContext.Current.CancellationToken);
+        data.Value = 2;
+        var files = Directory.GetFiles(scope.JournalDirectory);
+        await control.StoreJournal();
+        var damagedFile = Assert.Single(Directory.GetFiles(scope.JournalDirectory).Except(files));
+
+        // The change is recorded before the storage file, which does not contain it.
+        data.Serialized = () =>
+        {
+            data.Serialized = null;
+            data.Value = 3;
+        };
+        Assert.True(await point.StoreData(StoreMode.StoreOnly));
+        await scope.Crash();
+        Damage(damagedFile);
+        control = await scope.Start(x => x.Add<CallbackRoot>());
+        Assert.Equal(3, (await control.GetCrystal<CallbackRoot>().Data.Point.TryGet())?.Value);
+    }
+
+    [Theory]
+    [InlineData(1)] // Pins the documented limit: the previous file has been deleted, and the location of the new one is lost.
+    [InlineData(2)]
+    public async Task PreviousStorageFileIsUsedAfterItsReplacementHasBeenLostWithTheJournal(int storageHistoryFiles)
+    {
+        await using var scope = new RecoveryScope { StorageHistoryFiles = storageHistoryFiles, };
+        var control = await scope.Start(x => x.Add<RecoveryPoints>());
+        var point = control.GetCrystal<RecoveryPoints>().Data.PointA;
+        await SetFirst(1);
+        await control.Store(TestContext.Current.CancellationToken);
+        await SetFirst(2);
+        Assert.True(await point.StoreData(StoreMode.StoreOnly));
+        await scope.Crash();
+        Damage(Directory.GetFiles(scope.JournalDirectory).Order(StringComparer.Ordinal).Last());
+        control = await scope.Start(x => x.Add<RecoveryPoints>());
+        Assert.Equal(storageHistoryFiles == 1 ? null : 1, (await control.GetCrystal<RecoveryPoints>().Data.PointA.TryGet())?.First);
+        Assert.True(File.Exists(Path.Combine(scope.StorageDirectory, "KeepUnlistedFiles.txt"))); // The new file still exists.
+
+        async Task SetFirst(int value)
+        {
+            using var dataScope = await point.TryLock();
+            Assert.True(dataScope.IsValid);
+            dataScope.Data.First = value;
         }
     }
 
@@ -574,18 +651,12 @@ public class JournalReadFailureTest
     private static FileStream Lock(string path)
         => new(path, FileMode.Open, FileAccess.Read, FileShare.None);
 
-    private static void Damage(string path)
-    {
-        var data = File.ReadAllBytes(path);
-        data[data.Length / 2] ^= 0xFF;
-        File.WriteAllBytes(path, data);
-    }
-
     /// <summary>
     /// Changes the data several times, and saves each change in a separate journal file.
     /// </summary>
     private static async Task<string[]> AddFiles(RecoveryScope scope, RandomRoot data)
     {
+        await scope.StopBackgroundTask(); // Later snapshots would make the files unnecessary.
         await scope.Control.StoreJournal();
         var files = Directory.GetFiles(scope.JournalDirectory).ToHashSet();
         for (var i = data.Value; i < NumberOfChanges; i++)

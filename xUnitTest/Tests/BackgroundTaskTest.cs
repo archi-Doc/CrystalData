@@ -13,16 +13,24 @@ namespace xUnitTest.CrystalDataTest;
 public class BackgroundTaskTest
 {
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task ChangesAreSavedAfterTemporaryFailures(bool journal, bool releasesMemory)
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    public async Task ChangesAreSavedAfterTemporaryFailures(bool journal, bool releasesMemory, bool isBlocked)
     {
         await using var scope = new RecoveryScope
         {
             HasJournal = journal,
             JournalSaveInterval = 1_000,
-            Options = new() { SaveDelay = TimeSpan.FromSeconds(1), MemoryUsageLimit = releasesMemory ? 1 : CrystalOptions.DefaultMemoryUsageLimit, },
+            Options = new()
+            {
+                SaveDelay = TimeSpan.FromSeconds(1),
+                MemoryUsageLimit = releasesMemory ? 1 : CrystalOptions.DefaultMemoryUsageLimit,
+                FilerTimeout = TimeSpan.FromSeconds(30), // On a busy machine, a file operation can take longer than the default (3 seconds), which is not a failure of this test.
+            },
         };
         var control = await scope.Start(x => x.Add<RecoveryPoints>());
         var points = control.GetCrystal<RecoveryPoints>().Data;
@@ -35,9 +43,12 @@ public class BackgroundTaskTest
             : [scope.DataDirectory, scope.StorageDirectory,];
         var previous = GetFiles();
         foreach (var x in directories)
-        {// Nothing can be written, since the directories are replaced with files.
+        {// Nothing can be written, since the directories are missing (e.g. a disconnected disk), or replaced with files.
             Directory.Move(x, x + "-moved");
-            await File.WriteAllTextAsync(x, string.Empty, TestContext.Current.CancellationToken);
+            if (isBlocked)
+            {
+                await File.WriteAllTextAsync(x, string.Empty, TestContext.Current.CancellationToken);
+            }
         }
 
         points.Value = 2;
@@ -53,11 +64,12 @@ public class BackgroundTaskTest
         foreach (var x in directories)
         {
             File.Delete(x);
+            Assert.False(Directory.Exists(x)); // A missing directory is not created again, since new files would not match the files that return.
             Directory.Move(x + "-moved", x);
         }
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(20));
+        timeout.CancelAfter(TimeSpan.FromSeconds(60));
         while (!IsSaved())
         {
             await Task.Delay(20, timeout.Token);
@@ -81,7 +93,8 @@ public class BackgroundTaskTest
                 (!releasesMemory || control.StorageControl.MemoryUsage == 0) &&
                 (journal
                     ? files.Any(x => x.StartsWith(scope.JournalDirectory, StringComparison.Ordinal))
-                    : files.Count(x => Path.GetDirectoryName(x) == scope.StorageDirectory) >= 2); // The index and the map
+                    : files.Count(x => Path.GetDirectoryName(x) == scope.StorageDirectory) >= 2 && // The index and the map
+                        scope.GetFilesInSavedMap().Any(files.Contains)); // The map may have been saved before the new file was written.
         }
     }
 

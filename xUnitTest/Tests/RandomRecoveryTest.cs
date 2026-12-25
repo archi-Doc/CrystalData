@@ -238,6 +238,7 @@ public class RandomRecoveryTest
                 {
                     case 0:
                         this.operations.Add("StoreCrystal");
+                        _ = this.Crystal.Data; // It may have been released. In this case, there is nothing to save.
                         Assert.Equal(CrystalResult.Success, await this.Crystal.StoreData(StoreMode.StoreOnly, TestContext.Current.CancellationToken));
                         break;
                     case 1:
@@ -520,7 +521,8 @@ public class RandomRecoveryTest
             {
                 var storeMode = this.random.Next(2) == 0 ? StoreMode.StoreOnly : StoreMode.TryRelease;
                 this.operations.Add($"StoreCrystal({storeMode})");
-                Assert.Equal(CrystalResult.Success, await this.Crystal.StoreData(storeMode, TestContext.Current.CancellationToken));
+                var result = await this.Crystal.StoreData(storeMode, TestContext.Current.CancellationToken);
+                Assert.True(result == CrystalResult.Success || (result == CrystalResult.DataIsLocked && storeMode == StoreMode.TryRelease), result.ToString()); // The background task may be saving a storage point.
             }
             else if (n < 92)
             {

@@ -184,6 +184,19 @@ public class ValueTypeTest
     }
 
     [Fact]
+    public void JournalSettingsAreLimited()
+    {
+        var directory = new LocalDirectoryConfiguration("journal");
+        var configuration = new SimpleJournalConfiguration(directory, 1, 1);
+        Assert.Equal((256, 1_000), (configuration.JournalCapacityInMBs, configuration.SaveIntervalInMilliseconds));
+        configuration = new(directory, int.MaxValue, int.MaxValue) { BackupDirectoryConfiguration = new GlobalDirectoryConfiguration("backup"), };
+        Assert.Equal((int.MaxValue, int.MaxValue), (configuration.JournalCapacityInMBs, configuration.SaveIntervalInMilliseconds));
+        var copy = TinyhandSerializer.DeserializeFromString<SimpleJournalConfiguration>(TinyhandSerializer.SerializeToString(configuration));
+        Assert.Equal(configuration, copy);
+        Assert.Equal(EmptyDirectoryConfiguration.Default, new SimpleJournalConfiguration().DirectoryConfiguration);
+    }
+
+    [Fact]
     public void FilerJobsAreComparedByTheOperation()
     {
         var write = CreateWrite("path", 1, [1, 2], true);
@@ -235,13 +248,6 @@ public class ValueTypeTest
         var directory = new PathInformation("directory");
         Assert.True(directory.IsDirectory);
         Assert.False(directory.IsFile);
-
-        var memory = new CrystalMemoryResult(CrystalResult.Success, new byte[] { 1, 2, 3, });
-        Assert.True(memory.IsSuccess);
-        Assert.Contains("3", memory.ToString());
-        memory = new(CrystalResult.NotFound);
-        Assert.False(memory.IsSuccess);
-        Assert.True(memory.Data.IsEmpty);
 
         var owner = new CrystalMemoryOwnerResult(CrystalResult.Success, BytePool.RentedReadOnlyMemory.CreateFrom([1, 2, 3, 4]));
         Assert.True(owner.IsSuccess);
@@ -309,6 +315,7 @@ public class ValueTypeTest
     {
         IJournal journal = EmptyJournal.Default;
         Assert.Equal(typeof(EmptyJournal), journal.DataType);
+        Assert.Equal(CrystalResult.Success, await journal.Prepare(default));
         Assert.Equal(0, journal.MaxRecordLength);
         journal.GetWriter(JournalType.Record, out var writer);
         Assert.Equal(0ul, journal.Add(ref writer));

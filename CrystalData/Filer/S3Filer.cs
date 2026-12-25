@@ -1,9 +1,9 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
 using System.Collections.Concurrent;
+using Amazon.Runtime;
 using Amazon.S3;
 using Amazon.S3.Model;
-using CrystalData.Results;
 
 #pragma warning disable SA1124 // Do not use regions
 
@@ -20,6 +20,22 @@ public class S3Filer : FilerBase, IFiler
 {// Vault: S3Bucket/BucketName "AccessKeyId=SecretAccessKey"
     private const string WriteTestFile = "Write.test";
     private const int MaxWriteAttempts = 2;
+
+    /// <summary>
+    /// Provides the access key of the bucket for each request, so that a replaced key is used at once.
+    /// </summary>
+    private sealed class StorageKeyCredentials(IStorageKey storageKey, string bucket) : AWSCredentials
+    {
+        public override ImmutableCredentials GetCredentials()
+        {
+            if (!storageKey.TryGetKey(bucket, out var accessKeyPair))
+            {
+                throw new AmazonClientException($"No access key for bucket '{bucket}'.");
+            }
+
+            return new(accessKeyPair.AccessKeyId, accessKeyPair.SecretAccessKey, null);
+        }
+    }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="S3Filer"/> class without a bucket.
@@ -60,7 +76,7 @@ public class S3Filer : FilerBase, IFiler
     private ILogger? logger;
     private string bucket = string.Empty;
     private AmazonS3Client? client;
-    private ConcurrentDictionary<string, bool> checkedPath = new();
+    private ConcurrentDictionary<string, AccessKeyPair> checkedPath = new(); // The directories whose access has been checked, and the access key.
 
     #endregion
 
@@ -75,7 +91,7 @@ public class S3Filer : FilerBase, IFiler
 
         if (!this.CrystalControl.StorageKey.TryGetKey(this.bucket, out var accessKeyPair))
         {// No access key
-            this.logger?.GetWriter(LogLevel.Fatal)?.Write(CrystalDataHashed.S3Filer.NoAccessKey, this.bucket);
+            this.GetFatalWriter()?.Write(CrystalDataHashed.S3Filer.NoAccessKey, this.bucket, param.DataTypeName);
             return CrystalResult.NoAccess;
         }
 
@@ -83,7 +99,7 @@ public class S3Filer : FilerBase, IFiler
         {
             try
             {
-                this.client = new AmazonS3Client(accessKeyPair.AccessKeyId, accessKeyPair.SecretAccessKey);
+                this.client = new AmazonS3Client(new StorageKeyCredentials(this.CrystalControl.StorageKey, this.bucket));
             }
             catch
             {
@@ -93,8 +109,8 @@ public class S3Filer : FilerBase, IFiler
 
         // Write test.
         directoryPath = configuration is FileConfiguration ? StorageHelper.PathToDirectoryAndFile(configuration.Path).Directory : configuration.Path;
-        if (!this.checkedPath.ContainsKey(directoryPath))
-        {// Only successful checks are cached, so a failed check is retried.
+        if (!this.checkedPath.TryGetValue(directoryPath, out var checkedKey) || !checkedKey.Equals(accessKeyPair))
+        {// Only successful checks are cached, so a failed check is retried. Another key is checked again.
             try
             {
                 var path = StorageHelper.CombineWithSlash(directoryPath, WriteTestFile);
@@ -113,13 +129,13 @@ public class S3Filer : FilerBase, IFiler
                 goto NoAccess;
             }
 
-            this.checkedPath.TryAdd(directoryPath, true);
+            this.checkedPath[directoryPath] = accessKeyPair;
         }
 
         return CrystalResult.Success;
 
 NoAccess:
-        this.logger?.GetWriter(LogLevel.Fatal)?.Write(CrystalDataHashed.S3Filer.FailedToAccess, this.bucket, directoryPath);
+        this.GetFatalWriter()?.Write(CrystalDataHashed.S3Filer.FailedToAccess, $"{this.bucket}/{directoryPath}", param.DataTypeName);
         return CrystalResult.NoAccess;
     }
 
@@ -134,50 +150,43 @@ NoAccess:
 
         var tryCount = 0;
         work.Result = CrystalResult.Started;
-        var filePath = work.Path;
+        var filePath = work.QueuePath;
         if (work.Type == FilerWork.WorkType.Write)
         {// Write
+TryWrite:
+            tryCount++;
+            if (tryCount > MaxWriteAttempts)
+            {
+                work.Result = CrystalResult.FileOperationError;
+                return;
+            }
+
             try
             {
-TryWrite:
-                tryCount++;
-                if (tryCount > MaxWriteAttempts)
+                using (var ms = new ReadOnlyMemoryStream(work.WriteData.Memory))
                 {
-                    work.Result = CrystalResult.FileOperationError;
-                    return;
-                }
-
-                try
-                {
-                    using (var ms = new ReadOnlyMemoryStream(work.WriteData.Memory))
+                    var request = new Amazon.S3.Model.PutObjectRequest() { BucketName = this.bucket, Key = filePath, InputStream = ms, };
+                    var response = await client.PutObjectAsync(request, this.CancellationToken).ConfigureAwait(false);
+                    if (response.HttpStatusCode == System.Net.HttpStatusCode.OK)
                     {
-                        var request = new Amazon.S3.Model.PutObjectRequest() { BucketName = this.bucket, Key = filePath, InputStream = ms, };
-                        var response = await client.PutObjectAsync(request, this.CancellationToken).ConfigureAwait(false);
-                        if (response.HttpStatusCode == System.Net.HttpStatusCode.OK)
-                        {
-                            this.logger?.GetWriter(LogLevel.Debug)?.Write($"Written {filePath}, {work.WriteData.Memory.Length}");
-                            work.Result = CrystalResult.Success;
-                            return;
-                        }
+                        this.logger?.GetWriter(LogLevel.Debug)?.Write($"Written {filePath}, {work.WriteData.Memory.Length}");
+                        work.Result = CrystalResult.Success;
+                        return;
                     }
                 }
-                catch (OperationCanceledException)
-                {
-                    work.Result = CrystalResult.Aborted;
-                    return;
-                }
-                catch
-                {
-                }
-
-                // Retry
-                this.logger?.GetWriter(LogLevel.Warning)?.Write($"Retry {filePath}");
-                goto TryWrite;
             }
-            finally
+            catch (OperationCanceledException)
             {
-                work.ReturnWriteData();
+                work.Result = CrystalResult.Aborted;
+                return;
             }
+            catch
+            {
+            }
+
+            // Retry
+            this.logger?.GetWriter(LogLevel.Warning)?.Write($"Retry {filePath}");
+            goto TryWrite;
         }
         else if (work.Type == FilerWork.WorkType.Read)
         {// Read
@@ -201,6 +210,12 @@ TryWrite:
                     response.HttpStatusCode == System.Net.HttpStatusCode.PartialContent)
                 {
                     long? contentLength = response.ContentLength;
+                    if (contentLength >= 0 && contentLength < work.Length)
+                    {
+                        this.SetUnexpectedEnd(work);
+                        return;
+                    }
+
                     if (contentLength is null or < 0 or > int.MaxValue ||
                         (work.Length > 0 && contentLength != work.Length))
                     {
@@ -228,6 +243,11 @@ TryWrite:
                 (ex.StatusCode == System.Net.HttpStatusCode.NotFound && ex.ErrorCode != "NoSuchBucket"))
             {
                 work.Result = CrystalResult.NotFound;
+                return;
+            }
+            catch (AmazonS3Exception ex) when (work.Length > 0 && ex.StatusCode == System.Net.HttpStatusCode.RequestedRangeNotSatisfiable)
+            {// The range is outside the object.
+                this.SetUnexpectedEnd(work);
                 return;
             }
             catch (OperationCanceledException)
@@ -374,6 +394,10 @@ RepeatList:
     bool IFiler.SupportsPartialWrite => false;
 
     /// <inheritdoc/>
+    protected override string GetQueuePath(string path)
+        => path.StartsWith(StorageHelper.Slash) ? path[1..] : path; // The AWS SDK removes the slash from the keys of objects, but not from the prefix of a list.
+
+    /// <inheritdoc/>
     protected override void Dispose(bool disposing)
     {
         if (disposing)
@@ -387,4 +411,16 @@ RepeatList:
 
     private static bool IsSuccessStatusCode(System.Net.HttpStatusCode statusCode)
         => (int)statusCode is >= 200 and < 300;
+
+    private void SetUnexpectedEnd(FilerWork work)
+    {// The object is shorter than requested.
+        this.logger?.GetWriter(LogLevel.Error)?.Write($"Unexpected end of file: {work.Path}");
+        work.Result = CrystalResult.CorruptedData;
+    }
+
+    /// <summary>
+    /// Gets the writer for the reason why the bucket cannot be used. It does not depend on <see cref="CrystalOptions.EnableFilerLogger"/>, since the callers only return the result.
+    /// </summary>
+    private LogWriter? GetFatalWriter()
+        => this.CrystalControl?.LogUnit.RootLogService.GetLogger<S3Filer>().GetWriter(LogLevel.Fatal);
 }

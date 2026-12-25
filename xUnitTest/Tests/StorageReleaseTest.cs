@@ -1,9 +1,11 @@
 // Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
+using System.Reflection;
 using CrystalData;
 using Tinyhand;
 using ValueLink;
 using Xunit;
+using static xUnitTest.TestHelper;
 
 namespace xUnitTest.CrystalDataTest;
 
@@ -43,11 +45,54 @@ public partial class ReleaseRoot
     private StoragePoint<ReleaseNode> node = new();
 }
 
+[TinyhandObject(Structural = true)]
+public partial class LargeDefaultData
+{
+    [Key(0)]
+    public partial string Text { get; set; } = new('a', 1_000);
+}
+
+[TinyhandObject(Structural = true)]
+public partial class LargeDefaultRoot
+{
+    [Key(0, PropertyName = "Point", PropertyAccessibility = PropertyAccessibility.GetterOnly)]
+    private StoragePoint<LargeDefaultData> point = new();
+}
+
+[TinyhandObject(Structural = true)]
+public partial class ReleaseCallbackData
+{
+    [Key(0, PropertyName = "Point", PropertyAccessibility = PropertyAccessibility.GetterOnly)]
+    private StoragePoint<RecoveryData> point = new();
+
+    /// <summary>
+    /// Gets or sets the action that is called after the members are written.
+    /// </summary>
+    [IgnoreMember]
+    public Action? Serialized { get; set; }
+
+    [TinyhandOnSerialized]
+    private void OnSerialized()
+        => this.Serialized?.Invoke();
+}
+
+[TinyhandObject(Structural = true)]
+public partial class ReleaseCallbackRoot
+{
+    [Key(0, PropertyName = "Blocked", PropertyAccessibility = PropertyAccessibility.GetterOnly)]
+    private StoragePoint<ReleaseCallbackData> blocked = new();
+
+    [Key(1, PropertyName = "Other", PropertyAccessibility = PropertyAccessibility.GetterOnly)]
+    private StoragePoint<RecoveryData> other = new();
+}
+
 /// <summary>
 /// Verifies that collections accept changes after a release that could not be completed, and that changes are saved without an explicit request.
 /// </summary>
 public class StorageReleaseTest
 {
+    private const BindingFlags PrivateFlags = BindingFlags.Instance | BindingFlags.NonPublic;
+    private const int MinimumDataSize = 256; // The minimum size of an object in MemoryUsage.
     private static readonly CrystalOptions ShortDelay = new() { SaveDelay = TimeSpan.FromSeconds(1), };
 
     [Fact]
@@ -97,18 +142,19 @@ public class StorageReleaseTest
         var control = await scope.Start(x => x.Add<ReleaseRoot>());
         var point = control.GetCrystal<ReleaseRoot>().Data.Node;
         var node = await SetNode(point, 1);
-        using (var dataScope = await node.Point.TryLock())
+        using (var writer = node.Items.TryLock(1, AcquisitionMode.GetOnly))
         {
-            Assert.True(dataScope.IsValid);
-            Assert.False(await point.StoreData(StoreMode.TryRelease)); // The child is locked.
+            Assert.NotNull(writer);
+            Assert.False(await point.StoreData(StoreMode.TryRelease)); // The collection has a writer.
             Assert.Same(node, await point.TryGet());
-            dataScope.Data.First = 2;
+            writer.Value = 2;
+            Assert.NotNull(writer.Commit());
         }
 
         // The release is completed regardless of the memory usage and the save delay.
         await WaitUntil(async () => (await point.TryGet()) != node);
+        Assert.Equal(2, (await point.TryGet())!.Items.TryGet(1)!.Value);
         await SetNode(point, 3);
-        Assert.Equal(2, (await (await point.TryGet())!.Point.TryGet())!.First);
     }
 
     [Theory]
@@ -120,9 +166,9 @@ public class StorageReleaseTest
         var control = await scope.Start(x => x.Add<ReleaseRoot>());
         var point = control.GetCrystal<ReleaseRoot>().Data.Node;
         var node = await SetNode(point, 1);
-        using (var dataScope = await node.Point.TryLock())
+        using (var writer = node.Items.TryLock(1, AcquisitionMode.GetOnly))
         {
-            Assert.True(dataScope.IsValid);
+            Assert.NotNull(writer);
             Assert.False(await point.StoreData(StoreMode.TryRelease));
         }
 
@@ -298,6 +344,230 @@ public class StorageReleaseTest
         Assert.Equal(5, (await node.Point.TryGet())!.First);
     }
 
+    [Fact]
+    public async Task DataInMemoryIsAvailableWhileTheStorageControlIsBusy()
+    {
+        await using var scope = new RecoveryScope();
+        var control = await scope.Start(x => x.Add<RandomRoot>());
+        var root = control.GetCrystal<RandomRoot>().Data;
+        await CreateItems(root, 0, 2);
+        await scope.StopBackgroundTask();
+        Assert.True(IsAvailable());
+
+        bool IsAvailable()
+        {// The lock is also held while the metadata of a storage is serialized.
+            var lockObject = (Lock)typeof(StorageControl).GetField("lowestLockObject", PrivateFlags)!.GetValue(control.StorageControl)!;
+            using (lockObject.EnterScope())
+            {
+                return Task.Run(Access).Wait(TimeSpan.FromSeconds(10));
+            }
+        }
+
+        async Task Access()
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                var point = root.Items.IdChain.FindFirst(i)!.Point;
+                Assert.NotNull(await point.TryGet());
+                using var dataScope = await point.TryLock();
+                Assert.True(dataScope.IsRetrieved);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task RecentlyUsedDataStaysInMemory()
+    {
+        await using var scope = new RecoveryScope { Options = new() { MemoryUsageLimit = 10 * MinimumDataSize, }, };
+        var control = await scope.Start(x => x.Add<RandomRoot>(), false); // This test calls the method of the background task.
+        var root = control.GetCrystal<RandomRoot>().Data;
+        await CreateItems(root, 0, 20);
+        Assert.Equal(20 * MinimumDataSize, control.StorageControl.MemoryUsage);
+        await ReleaseExcess(control);
+        AssertLoaded(root, 20, Enumerable.Range(10, 10));
+
+        // Used in different ways, and loaded again.
+        Assert.NotNull(await GetPoint(root, 10).TryGet());
+        using (var dataScope = await GetPoint(root, 11).TryLock())
+        {
+            Assert.True(dataScope.IsValid);
+        }
+
+        for (var i = 0; i < 5; i++)
+        {
+            Assert.NotNull(await GetPoint(root, i).TryGet());
+        }
+
+        await ReleaseExcess(control);
+        AssertLoaded(root, 20, [0, 1, 2, 3, 4, 10, 11, 17, 18, 19]);
+        Assert.Equal(10 * MinimumDataSize, control.StorageControl.MemoryUsage);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReleaseEndsAlthoughDataIsLoadedAgain(bool isTerminated)
+    {
+        await using var scope = new RecoveryScope();
+        var control = await scope.Start(x => x.Add<ReleaseCallbackRoot>(), false);
+        var root = control.GetCrystal<ReleaseCallbackRoot>().Data;
+        var other = control.CreateCrystal<ReleaseCallbackRoot>(scope.GetConfiguration<ReleaseCallbackRoot>("Other")).Data;
+        root.Blocked.Set(new());
+        other.Blocked.Set(new());
+        Assert.True(await root.Blocked.StoreData(StoreMode.TryRelease));
+        Assert.True(await other.Blocked.StoreData(StoreMode.TryRelease));
+
+        // Another thread uses one of the points while the other one is being released, so there is always data in memory.
+        var count = 0;
+        Load(root.Blocked, other.Blocked);
+        var task = isTerminated ? scope.Stop() : control.StoreAndRelease(TestContext.Current.CancellationToken);
+        await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken));
+        var isCompleted = task.IsCompleted;
+        count = int.MinValue; // Ends the release in any case.
+        await task;
+        Assert.True(isCompleted);
+
+        void Load(StoragePoint<ReleaseCallbackData> point, StoragePoint<ReleaseCallbackData> next)
+        {
+            if (Interlocked.Increment(ref count) > 0)
+            {
+                point.TryGet().AsTask().GetAwaiter().GetResult()!.Serialized = () => Load(next, point);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task DataThatIsUsedAllTheTimeIsReleased()
+    {
+        await using var scope = new RecoveryScope { Options = new() { MemoryUsageLimit = 1, }, };
+        var control = await scope.Start(x => x.Add<ReleaseCallbackRoot>(), false);
+        var root = control.GetCrystal<ReleaseCallbackRoot>().Data;
+        root.Blocked.Set(new());
+        root.Other.Set(new() { First = 1, });
+        var blocked = (await root.Blocked.TryGet())!;
+        using (var dataScope = await blocked.Point.TryLock())
+        {// The parent of the locked point cannot be released.
+            Assert.True(dataScope.IsValid);
+            var count = 0;
+            blocked.Serialized = () =>
+            {// The other data is used during each attempt to release something, but not loaded again.
+                count++;
+                if (HasData(root.Other))
+                {
+                    _ = root.Other.TryGet();
+                }
+            };
+
+            await ReleaseStorage(control);
+            Assert.InRange(count, 1, 3);
+            Assert.False(HasData(root.Other));
+            Assert.True(HasData(root.Blocked));
+        }
+
+        blocked.Serialized = null;
+        Assert.Equal(1, (await root.Other.TryGet())!.First);
+    }
+
+    [Fact]
+    public async Task ReleaseDoesNotWaitForDataThatIsLoadedInTheMeantime()
+    {
+        await using var scope = new RecoveryScope();
+        var control = await scope.Start(x => x.Add<RandomRoot>(), false);
+        var root = control.GetCrystal<RandomRoot>().Data;
+        await CreateItems(root, 0, 2);
+        var (locked, released) = (GetPoint(root, 0), GetPoint(root, 1));
+        Task task;
+        using (var dataScope = await locked.TryLock())
+        {
+            Assert.True(dataScope.IsValid);
+            task = control.StoreAndRelease(TestContext.Current.CancellationToken);
+            await WaitUntil(() => Task.FromResult(!HasData(released)));
+            dataScope.Data.Value = 10;
+        }
+
+        using (var dataScope = await released.TryLock())
+        {// The data is used again. The release only waits for the scope that existed before.
+            Assert.True(dataScope.IsRetrieved);
+            dataScope.Data.Value = 11;
+            await task.WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken);
+            Assert.False(HasData(locked));
+            Assert.True(HasData(released));
+        }
+
+        await scope.Stop();
+        control = await scope.Start(x => x.Add<RandomRoot>());
+        root = control.GetCrystal<RandomRoot>().Data;
+        Assert.Equal(10, (await GetPoint(root, 0).TryGet())!.Value);
+        Assert.Equal(11, (await GetPoint(root, 1).TryGet())!.Value);
+    }
+
+    [Fact]
+    public async Task MemoryUsageIsUpdatedWhenTheDataIsSaved()
+    {
+        await using var scope = new RecoveryScope();
+        var control = await scope.Start(x => x.Add<MigrationRoot>(), false);
+        var root = control.GetCrystal<MigrationRoot>().Data;
+        root.Text.Set(new('a', 1_000));
+        Assert.InRange(control.StorageControl.MemoryUsage, 1_000, 1_010);
+        await control.StoreAndRelease(TestContext.Current.CancellationToken);
+        Assert.Equal(0, control.StorageControl.MemoryUsage);
+        Assert.NotNull(await control.GetCrystal<MigrationRoot>().Data.Text.TryGet());
+        Assert.InRange(control.StorageControl.MemoryUsage, 1_000, 1_010);
+    }
+
+    [Fact]
+    public async Task DefaultDataCountsUntilItIsSaved()
+    {
+        await using var scope = new RecoveryScope();
+        var control = await scope.Start(x => x.Add<LargeDefaultRoot>(), false);
+        using (var dataScope = await control.GetCrystal<LargeDefaultRoot>().Data.Point.TryLock())
+        {
+            Assert.True(dataScope.IsCreated);
+            Assert.Equal(1_000, dataScope.Data.Text.Length);
+        }
+
+        Assert.Equal(MinimumDataSize, control.StorageControl.MemoryUsage);
+        await control.Store(TestContext.Current.CancellationToken);
+        Assert.InRange(control.StorageControl.MemoryUsage, 1_000, 1_010);
+    }
+
+    private static async Task CreateItems(RandomRoot root, int start, int count)
+    {
+        for (var i = start; i < start + count; i++)
+        {
+            using (root.Items.LockObject.EnterScope())
+            {
+                root.Items.Add(new(i));
+            }
+
+            using var dataScope = await GetPoint(root, i).TryLock();
+            Assert.True(dataScope.IsCreated);
+            dataScope.Data.Value = i;
+        }
+    }
+
+    private static bool HasData<TData>(StoragePoint<TData> point)
+        where TData : class
+    {
+        var storageObject = typeof(StoragePoint<TData>).GetField("storageObject", PrivateFlags)!.GetValue(point)!;
+        return (bool)storageObject.GetType().GetProperty("HasData", PrivateFlags)!.GetValue(storageObject)!;
+    }
+
+    private static void AssertLoaded(RandomRoot root, int count, IEnumerable<int> expected)
+        => Assert.Equal(expected, Enumerable.Range(0, count).Where(x => HasData(GetPoint(root, x))));
+
+    private static Task<bool> ReleaseStorage(CrystalControl control)
+        => (Task<bool>)typeof(StorageControl).GetMethod("ReleaseStorage", PrivateFlags)!.Invoke(control.StorageControl, [TestContext.Current.CancellationToken])!;
+
+    private static async Task ReleaseExcess(CrystalControl control)
+    {// The method returns after a limited time, so several calls are necessary if the files are written slowly.
+        for (var i = 0; control.StorageControl.StorageReleaseRequired; i++)
+        {
+            Assert.True(i < 100);
+            await ReleaseStorage(control);
+        }
+    }
+
     private static async Task<ReleaseNode> SetNode(StoragePoint<ReleaseNode> point, int value)
     {
         using var dataScope = await point.TryLock();
@@ -325,15 +595,5 @@ public class StorageReleaseTest
 
         await scope.WaitForFiler(); // The file may be being written.
         return path!;
-    }
-
-    private static async Task WaitUntil(Func<Task<bool>> condition)
-    {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(20));
-        while (!await condition())
-        {
-            await Task.Delay(20, timeout.Token);
-        }
     }
 }

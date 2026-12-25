@@ -13,7 +13,7 @@ public interface ICrystal : IStructuralObject, IStructuralRoot, IPersistable
     CrystalControl CrystalControl { get; }
 
     /// <summary>
-    /// Gets the settings in use. Default values of <see cref="CrystalOptions"/>, such as the backup location, are filled in when the crystal is prepared.
+    /// Gets the settings in use, including the file name and the values of <see cref="CrystalOptions"/>, such as the backup location, that are used if they are not set.
     /// </summary>
     CrystalConfiguration CrystalConfiguration { get; }
 
@@ -36,10 +36,10 @@ public interface ICrystal : IStructuralObject, IStructuralRoot, IPersistable
     /// Gets the data. If it is not in memory, it is loaded synchronously.
     /// </summary>
     /// <remarks>
-    /// To load the data asynchronously and to handle failures, call <see cref="PrepareAndLoad(bool)"/> before.<br/>
+    /// To load the data asynchronously and to handle failures, call <see cref="PrepareAndLoad(bool)"/> before. If it has failed, do not use this property: it loads the data without a query, and saves new data if there is no valid file.<br/>
     /// This property does not lock the data. If several threads use it, protect your changes with the lock of the data, see <c>LockMemberName</c> of <c>[TinyhandObject]</c>.<br/>
     /// Do not keep the object after <see cref="CrystalControl.StoreAndRelease(CancellationToken)"/>: get it again from this property.
-    /// After <see cref="Delete"/>, this property returns an object with default values that is not saved.
+    /// After <see cref="Delete"/>, this property returns an object with default values that is not saved until the crystal is configured again.
     /// </remarks>
     /// <exception cref="InvalidOperationException"><see cref="CrystalControl.PrepareAndLoad(bool, bool)"/> has not been called.</exception>
     /// <exception cref="IOException">The data cannot be loaded, for example because the file is locked.</exception>
@@ -51,7 +51,8 @@ public interface ICrystal : IStructuralObject, IStructuralRoot, IPersistable
     /// <param name="configuration">The new settings.</param>
     /// <remarks>
     /// Call <see cref="PrepareAndLoad(bool)"/> afterwards. Until then, the data is not saved, and <see cref="IPersistable.StoreData(StoreMode, CancellationToken)"/> returns <see cref="CrystalResult.NotPrepared"/>.<br/>
-    /// The old files are not moved or deleted.
+    /// If the file has changed, call <c>StoreData()</c>, too: until the new file has been written, a crash loses the data, also with a journal. The old files are not moved or deleted.<br/>
+    /// A deleted crystal can be used again after this method.
     /// </remarks>
     void Configure(CrystalConfiguration configuration);
 
@@ -60,7 +61,7 @@ public interface ICrystal : IStructuralObject, IStructuralRoot, IPersistable
     /// </summary>
     /// <param name="configuration">The new file.</param>
     /// <remarks>
-    /// Call <see cref="PrepareAndLoad(bool)"/>, and then <see cref="IPersistable.StoreData(StoreMode, CancellationToken)"/> to write the new file.<br/>
+    /// Call <see cref="PrepareAndLoad(bool)"/>, and then <see cref="IPersistable.StoreData(StoreMode, CancellationToken)"/> to write the new file. Before this, a crash loses the data, also with a journal.<br/>
     /// The old files are not moved or deleted.
     /// </remarks>
     /// <example>
@@ -92,13 +93,13 @@ public interface ICrystal : IStructuralObject, IStructuralRoot, IPersistable
     /// <see langword="false"/> to continue without a question. Use it in services and tests.
     /// </param>
     /// <returns>
-    /// <see cref="CrystalResult.Success"/> if the data was loaded or created, or had been loaded before; <see cref="CrystalResult.Deleted"/> after <see cref="Delete"/>; otherwise, the reason of the failure.
+    /// <see cref="CrystalResult.Success"/> if the data was loaded or created, or had been loaded before; <see cref="CrystalResult.Deleted"/> after <see cref="Delete"/>, until the crystal is configured again; otherwise, the reason of the failure.
     /// After a failure, the files are not replaced, and this method can be called again.
     /// </returns>
     /// <remarks>
     /// Crystals that were registered with the builder are loaded by <see cref="CrystalControl.PrepareAndLoad(bool, bool)"/>.
     /// Call this method for crystals from <see cref="CrystalControl.CreateCrystal{TData}(CrystalConfiguration, bool)"/>, and after the settings have been changed.<br/>
-    /// Snapshots that are damaged or cannot be deserialized are deleted.
+    /// Snapshots that are damaged or cannot be deserialized are deleted, and logged as errors.
     /// </remarks>
     /// <exception cref="InvalidOperationException"><see cref="CrystalControl.PrepareAndLoad(bool, bool)"/> has not been called.</exception>
     Task<CrystalResult> PrepareAndLoad(bool useQuery);
@@ -108,8 +109,10 @@ public interface ICrystal : IStructuralObject, IStructuralRoot, IPersistable
     /// </summary>
     /// <returns><see cref="CrystalResult.Success"/> if the crystal was deleted, or had been deleted before; otherwise, the reason of the failure. This method can be called again.</returns>
     /// <remarks>
-    /// If other crystals use the same storage directory, their storage points are lost, too. To keep them, delete only the data of the storage points with <see cref="StoragePoint{TData}.DeleteData(DateTime, bool)"/>.<br/>
-    /// The data is loaded before, if necessary. The crystal cannot be used afterwards.
+    /// If other crystals use the same storage directory, their storage points are deleted, too: only their data that is in memory is saved again. To keep them, delete only the data of the storage points with <see cref="StoragePoint{TData}.DeleteData(DateTime, bool)"/>.<br/>
+    /// If the storage directory is <see cref="CrystalOptions.DataDirectory"/> (e.g. an empty path) or contains it, only the files of the storage are deleted.<br/>
+    /// The data is loaded before, if necessary. To use the crystal again, call <see cref="Configure(CrystalConfiguration)"/>, <see cref="PrepareAndLoad(bool)"/>, and <c>StoreData()</c>.<br/>
+    /// Save the metadata with <see cref="CrystalControl.Store(CancellationToken)"/> or <see cref="CrystalControl.StoreAndRip(CancellationToken)"/>. Otherwise, the next start can regard the files as lost, see <see cref="CrystalConfiguration.RequiredForLoading"/>.
     /// </remarks>
     Task<CrystalResult> Delete();
 }

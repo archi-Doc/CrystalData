@@ -125,13 +125,7 @@ public static partial class StorageHelper
         }
 
         size /= 100;
-        if (size < 100)
-        {
-            return $"{size / 10}.{size % 10}E";
-        }
-
-        size /= 10;
-        return $"{size}E";
+        return $"{size / 10}.{size % 10}E"; // The maximum is 9.2E.
     }
 
     /// <summary>
@@ -183,13 +177,7 @@ public static partial class StorageHelper
             return path;
         }
 
-        var root = Path.GetPathRoot(path);
-        if (string.IsNullOrEmpty(root))
-        {
-            return path;
-        }
-
-        return path.Substring(root.Length);
+        return path.Substring(Path.GetPathRoot(path)!.Length);
     }
 
     /// <summary>

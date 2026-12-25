@@ -7,7 +7,8 @@ namespace CrystalData;
 /// </summary>
 /// <remarks>
 /// The files are identified by numbers. A number of 0 creates a new file, and returns its number by reference.
-/// Failures are returned as <see cref="CrystalResult"/>, not thrown.
+/// Failures are returned as <see cref="CrystalResult"/>, not thrown. The methods can be called by several threads.<br/>
+/// The list of the files is saved by <c>StoreData()</c>, and its changes are recorded in the journal. Until one of them has been written, a crash can leave a new file that is not listed.
 /// </remarks>
 public interface IStorage : IPersistable
 {
@@ -78,7 +79,7 @@ public interface IStorage : IPersistable
     Task<CrystalResult> DeleteAsync(ref ulong fileId);
 
     /// <summary>
-    /// Deletes the whole storage directory and its backup, including the data of all crystals that use it.
+    /// Deletes the whole storage directory and its backup, including the data of all crystals that use it. Only their data that is in memory is saved again.
     /// </summary>
     /// <returns><see cref="CrystalResult.Success"/>, or the reason of the failure.</returns>
     Task<CrystalResult> DeleteStorageAsync();
@@ -106,6 +107,34 @@ public interface IStorage : IPersistable
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Writes the data of a storage object to a new file. Call <see cref="CommitFile(ulong)"/> after the location of the file has been recorded.
+    /// </summary>
+    /// <param name="fileId">When this method returns, the file identifier.</param>
+    /// <param name="dataToBeShared">The data. Do not change the bytes until the operation has completed.</param>
+    /// <returns><see cref="CrystalResult.Success"/>, or the reason of the failure.</returns>
+    internal Task<CrystalResult> PutObjectAsync(out ulong fileId, BytePool.RentedReadOnlyMemory dataToBeShared)
+    {
+        fileId = 0;
+        return this.PutAsync(ref fileId, dataToBeShared);
+    }
+
+    /// <summary>
+    /// Determines whether a file is in the index. A new file is not, if all files have been deleted since it was added.
+    /// </summary>
+    /// <param name="fileId">The file identifier.</param>
+    /// <returns><see langword="true"/> if the storage contains the file.</returns>
+    internal bool HasFile(ulong fileId)
+        => true;
+
+    /// <summary>
+    /// Adds a file that was written by <see cref="PutObjectAsync(out ulong, BytePool.RentedReadOnlyMemory)"/> to the saved index. It has no effect on other files.
+    /// </summary>
+    /// <param name="fileId">The file identifier.</param>
+    internal void CommitFile(ulong fileId)
+    {
     }
 
     /// <summary>

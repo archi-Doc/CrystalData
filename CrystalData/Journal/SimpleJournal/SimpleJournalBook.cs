@@ -35,11 +35,26 @@ public partial class SimpleJournal
 
         // internal string? BackupPath => this.backupPath;
 
-        internal bool IsSaved => this.path != null;
+        /// <summary>
+        /// Gets a value indicating whether the main file and its backup have been written.
+        /// </summary>
+        internal bool IsSaved => this.path != null && this.HasBackup;
+
+        /// <summary>
+        /// Gets a value indicating whether the backup does not have to be written: it exists, or is not configured, or the file is damaged and cannot be copied.
+        /// </summary>
+        internal bool HasBackup => this.isBackedUp || this.IsDamaged || this.simpleJournal.backupFiler is null;
+
+        /// <summary>
+        /// Gets a value indicating whether the records have been lost for good: neither the main file nor its backup is valid.
+        /// </summary>
+        internal bool IsDamaged { get; private set; }
 
         internal bool IsInMemory => this.memoryOwner.Memory.Length > 0;
 
         internal bool IsIncomplete => this.bookType == BookType.Incomplete;
+
+        internal bool IsMergeable => this.IsIncomplete && this.IsSaved && !this.IsDamaged;
 
         private SimpleJournal simpleJournal;
 
@@ -50,15 +65,16 @@ public partial class SimpleJournal
         private BookType bookType;
         private string? path;
         private string? backupPath;
+        private bool isBackedUp;
         private ulong hash;
         private BytePool.RentedReadOnlyMemory memoryOwner;
 
         #endregion
 
-        public static Book? TryAdd(SimpleJournal simpleJournal, Book.GoshujinClass books, PathInformation pathInformation)
+        public static Book? TryAdd(SimpleJournal simpleJournal, IFiler filer, Book.GoshujinClass books, PathInformation pathInformation)
         {
-            if (pathInformation.Length <= 0 || pathInformation.Length > int.MaxValue)
-            {// Directories, empty files, and oversized books are not journal data.
+            if (!pathInformation.IsFile || pathInformation.Length > int.MaxValue)
+            {// Directories and oversized books are not journal data.
                 return null;
             }
 
@@ -86,6 +102,11 @@ public partial class SimpleJournal
             {
                 return null;
             }
+            else if (pathInformation.Length == 0)
+            {// The process ended before the file was written.
+                filer.DeleteAndForget(pathInformation.Path);
+                return null;
+            }
 
             var book = new Book(simpleJournal);
             book.position = bookTitle.JournalPosition;
@@ -102,13 +123,8 @@ public partial class SimpleJournal
             return book;
         }
 
-        public static Book? AppendNewBook(SimpleJournal simpleJournal, ulong position, byte[] data, int dataLength)
+        public static void AppendNewBook(SimpleJournal simpleJournal, ulong position, byte[] data, int dataLength)
         {
-            if (dataLength == 0)
-            {
-                return default;
-            }
-
             var book = new Book(simpleJournal);
             book.position = position;
             book.length = dataLength;
@@ -123,8 +139,6 @@ public partial class SimpleJournal
             {
                 book.Goshujin = simpleJournal.books;
             }
-
-            return book;
         }
 
         public static async Task<bool> MergeBooks(SimpleJournal simpleJournal, ulong start, ulong end, BytePool.RentedReadOnlyMemory toBeMoved)
@@ -146,24 +160,21 @@ public partial class SimpleJournal
             var succeeded = false;
             try
             {
-                using (simpleJournal.lockBooks.EnterScope())
-                {// Check the range first so that an unused merged book is not left behind (it would overlap the books on the next start).
-                    if (!TryGetRange(simpleJournal, start, end, out _, out _))
-                    {
-                        return false;
-                    }
-                }
-
                 // Save the merged book first
-                if (await book.SaveAsync().ConfigureAwait(false) == false)
+                if (!await book.SaveAsync().ConfigureAwait(false))
                 {
+                    return false;
+                }
+                else if (!await book.SaveBackupAsync().ConfigureAwait(false))
+                {// The originals are kept in both directories.
+                    book.DeleteInternal();
                     return false;
                 }
 
                 using (simpleJournal.lockBooks.EnterScope())
                 {
                     if (!TryGetRange(simpleJournal, start, end, out var lower, out var upper))
-                    {
+                    {// An unused merged book must not be left behind (it would overlap the books on the next start).
                         book.DeleteInternal();
                         return false;
                     }
@@ -222,9 +233,13 @@ public partial class SimpleJournal
             return true;
         }
 
+        /// <summary>
+        /// Writes the main file. It does not depend on the backup, since the changes can be restored as soon as one copy exists.
+        /// </summary>
+        /// <returns><see langword="true"/> if the file exists.</returns>
         public async Task<bool> SaveAsync()
         {
-            if (this.IsSaved)
+            if (this.path is not null)
             {
                 return true;
             }
@@ -244,23 +259,75 @@ public partial class SimpleJournal
                 return false;
             }
 
-            if (this.simpleJournal.BackupConfiguration is not null &&
-                this.simpleJournal.backupFiler is not null)
-            {
-                this.backupPath ??= StorageHelper.CombineWithSlash(this.simpleJournal.BackupConfiguration.Path, this.GetFileName());
-                result = await this.simpleJournal.backupFiler.WriteAsync(this.backupPath, 0, this.memoryOwner).ConfigureAwait(false);
-                if (result.IsFailure())
-                {
-                    return false;
-                }
-            }
-
             using (this.simpleJournal.lockBooks.EnterScope())
             {
                 this.path = path;
             }
 
             return true;
+        }
+
+        /// <summary>
+        /// Writes the backup. The records are read from the main file if they are not in memory.
+        /// </summary>
+        /// <returns><see langword="true"/> if the backup exists, or is not possible because the records have been lost.</returns>
+        public async Task<bool> SaveBackupAsync()
+        {
+            if (this.HasBackup ||
+                this.simpleJournal.BackupConfiguration is null ||
+                this.simpleJournal.backupFiler is null)
+            {
+                return true;
+            }
+
+            var data = this.ShareMemory();
+            if (data.IsEmpty)
+            {
+                var loadResult = await this.simpleJournal.LoadBook(this).ConfigureAwait(false);
+                if (loadResult.IsFailure())
+                {
+                    return this.IsDamaged;
+                }
+
+                data = this.ShareMemory();
+                if (data.IsEmpty)
+                {// Released in the meantime
+                    return false;
+                }
+            }
+
+            this.backupPath ??= StorageHelper.CombineWithSlash(this.simpleJournal.BackupConfiguration.Path, this.GetFileName());
+            var result = await this.simpleJournal.backupFiler.WriteAsync(this.backupPath, 0, data).ConfigureAwait(false);
+            data.Return();
+            if (result.IsFailure())
+            {
+                return false;
+            }
+
+            using (this.simpleJournal.lockBooks.EnterScope())
+            {
+                this.isBackedUp = true;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Specifies that the backup does not have to be written: it exists, or the records are not necessary any more.
+        /// </summary>
+        public void SetBackedUp()
+            => this.isBackedUp = true;
+
+        /// <summary>
+        /// Specifies that neither the main file nor its backup can ever be read. The book stays in the list, but does not prevent the others from being merged, backed up, or deleted.
+        /// </summary>
+        public void SetDamagedInternal()
+        {// using (this.simpleJournal.lockBooks.EnterScope())
+            if (!this.IsDamaged)
+            {
+                this.IsDamaged = true;
+                this.simpleJournal.logger.GetWriter(LogLevel.Error)?.Write($"Damaged or lost: {this}");
+            }
         }
 
         public void ReleaseMemoryInternal()
@@ -309,6 +376,9 @@ public partial class SimpleJournal
         public override string ToString()
             => $"Book [{this.Position}, {this.NextPosition})";
 
+        internal bool IsSameFile(Book book)
+            => this.position == book.position && this.hash == book.hash && this.length == book.length && this.bookType == book.bookType;
+
         internal bool IsValidData(ReadOnlySpan<byte> data)
             => this.length == data.Length && FarmHash.Hash64(data) == this.hash;
 
@@ -349,6 +419,18 @@ public partial class SimpleJournal
         {// using (simpleJournal.lockBooks.EnterScope())
             (lower, upper) = simpleJournal.books.PositionChain.GetRange(start, end - 1);
             return lower is not null && upper is not null && lower.position == start && upper.NextPosition == end;
+        }
+
+        /// <summary>
+        /// Shares the records in memory, which can be released by another thread at any time.
+        /// </summary>
+        /// <returns>The records to be returned once, or empty if they are not in memory.</returns>
+        private BytePool.RentedReadOnlyMemory ShareMemory()
+        {
+            using (this.simpleJournal.lockBooks.EnterScope())
+            {
+                return this.IsInMemory ? this.memoryOwner.IncrementAndShare() : default;
+            }
         }
     }
 }

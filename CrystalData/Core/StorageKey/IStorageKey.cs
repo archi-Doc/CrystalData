@@ -23,7 +23,7 @@ public interface IStorageKey
     /// <param name="bucket">The name of the bucket.</param>
     /// <param name="accessKeyPair">The access key.</param>
     /// <returns><see langword="true"/> if the key was added. The default implementation always returns <see langword="true"/>, and does not check the key.</returns>
-    /// <remarks>A key that is replaced after the bucket was accessed is not used until the next start.</remarks>
+    /// <remarks>The key can be replaced at any time. The next request uses the new one.</remarks>
     bool AddKey(string bucket, AccessKeyPair accessKeyPair);
 
     /// <summary>

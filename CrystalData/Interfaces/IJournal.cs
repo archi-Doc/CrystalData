@@ -9,12 +9,13 @@ namespace CrystalData;
 /// </summary>
 /// <remarks>
 /// A position is the number of bytes since the start of the journal, and is never 0 for a valid journal. Structural objects add their records automatically.<br/>
+/// A record can be restored after a crash when it has been written to a file: every second, or by <c>StoreData()</c>. Several threads can add and read records at the same time.<br/>
 /// Get the instance from <see cref="CrystalControl.Journal"/>.
 /// </remarks>
 public interface IJournal : IPersistable
 {
     /// <summary>
-    /// Gets the maximum size of a record in bytes. Larger changes are not recorded.
+    /// Gets the maximum size of a record in bytes. Larger changes are not recorded, and the changed data is saved as soon as possible instead.
     /// </summary>
     int MaxRecordLength { get; }
 
@@ -29,14 +30,14 @@ public interface IJournal : IPersistable
     /// Creates a writer for one record. Write the content of the record, and pass the writer to <see cref="Add(ref TinyhandWriter)"/>.
     /// </summary>
     /// <param name="recordType">The type of the record.</param>
-    /// <param name="writer">The writer. It must be passed to <see cref="Add(ref TinyhandWriter)"/>, or disposed.</param>
+    /// <param name="writer">The writer. It must be passed to <see cref="Add(ref TinyhandWriter)"/>, or disposed, on the same thread.</param>
     void GetWriter(JournalType recordType, out TinyhandWriter writer);
 
     /// <summary>
     /// Adds a record to the memory buffer, and disposes the writer. The buffer is written to the files every second.
     /// </summary>
     /// <param name="writer">The writer from <see cref="GetWriter(JournalType, out TinyhandWriter)"/>.</param>
-    /// <returns>The position after the record. If the record is larger than <see cref="MaxRecordLength"/>, it is not added, an error is logged, and the current position is returned.</returns>
+    /// <returns>The position after the record. If the record is larger than <see cref="MaxRecordLength"/>, it is not added, an error is logged, and 0 is returned.</returns>
     ulong Add(ref TinyhandWriter writer);
 
     /// <summary>
@@ -58,7 +59,7 @@ public interface IJournal : IPersistable
     ulong GetCurrentPosition();
 
     /// <summary>
-    /// <b>Deletes all journal files</b>, and continues at another position. It is called if the journal does not match the data; do not call it directly.
+    /// <b>Deletes all journal files</b>, and continues at another position. CrystalData does not call it. Changes that are only recorded in the journal cannot be restored afterwards.
     /// </summary>
     /// <param name="position">The position of the next record.</param>
     void ResetJournal(ulong position);

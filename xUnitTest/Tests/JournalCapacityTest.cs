@@ -1,9 +1,11 @@
 // Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
+using System.Reflection;
 using CrystalData;
 using CrystalData.Supplement;
 using Tinyhand;
 using Xunit;
+using static xUnitTest.TestHelper;
 
 namespace xUnitTest.CrystalDataTest;
 
@@ -63,16 +65,6 @@ public abstract class JournalCapacityTestBase
     protected static async Task<int> GetPoint(StoragePoint<RecoveryData> point)
         => (await point.TryGet())?.First ?? 0;
 
-    protected static async Task WaitUntil(Func<bool> condition)
-    {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(20));
-        while (!condition())
-        {
-            await Task.Delay(20, timeout.Token);
-        }
-    }
-
     private protected static void Register(RecoveryScope.Registration registration)
     {
         registration.Add<CapacityData>();
@@ -104,6 +96,75 @@ public class JournalCapacityTest : JournalCapacityTestBase
             await scope.Stop();
             Assert.InRange(scope.GetJournalSize(), Math.Min(Megabyte / 3 * i, Megabyte / 2), Megabyte);
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OlderSnapshotIsRestoredIfTheDataHasNotBeenChangedForALongTime(bool isCrashed)
+    {
+        await using var scope = new RecoveryScope { NumberOfHistoryFiles = 2, JournalCapacity = 1, JournalFileLength = FileLength, };
+        var control = await scope.Start(Register);
+        var crystal = control.GetCrystal<RecoveryPoints>();
+        crystal.Data.Value = 1;
+        await control.Store(TestContext.Current.CancellationToken);
+        var snapshots = scope.GetSnapshots(scope.DataDirectory, nameof(RecoveryPoints));
+        Assert.True(Waypoint.TryParse(Path.GetFileName(snapshots[^1]).Split('.')[1], out var waypoint));
+
+        // The records that follow the snapshot are deleted because of the capacity.
+        await AddFiles(control, 2 * Megabyte);
+        await control.Store(TestContext.Current.CancellationToken);
+        Assert.True(control.Journal!.GetStartingPosition() > waypoint.JournalPosition);
+        crystal.Data.Value = 2;
+        await control.Store(TestContext.Current.CancellationToken);
+        if (isCrashed)
+        {
+            await scope.Crash();
+        }
+        else
+        {
+            await scope.Stop();
+        }
+
+        // The journal still contains all changes since the older snapshot.
+        snapshots = scope.GetSnapshots(scope.DataDirectory, nameof(RecoveryPoints));
+        Assert.Equal(2, snapshots.Length);
+        File.Delete(snapshots[^1]);
+        control = await scope.Start(Register);
+        Assert.Equal(2, control.GetCrystal<RecoveryPoints>().Data.Value);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChangesAreRestoredAfterACrashDuringTheFirstSave(bool isMap)
+    {// The records before the clean shutdown have been deleted because of the capacity. They are not necessary for the previous snapshot.
+        await using var scope = new RecoveryScope { NumberOfHistoryFiles = 2, JournalCapacity = 0, JournalFileLength = FileLength, };
+        var control = await scope.Start(Register);
+        control.GetCrystal<RecoveryPoints>().Data.Value = 1;
+        await SetPoint(control.GetCrystal<RecoveryPoints>().Data.PointA, 1);
+        control.GetCrystal<CapacityData>().Data.Value = 1;
+        await scope.Stop();
+
+        control = await scope.Start(Register);
+        var position = control.Journal!.GetCurrentPosition();
+        var crystal = control.GetCrystal<RecoveryPoints>();
+        crystal.Data.Value = 2;
+        await SetPoint(crystal.Data.PointA, 2);
+        await control.StoreJournal();
+        await scope.LimitJournal();
+        Assert.Equal(position, control.Journal.GetStartingPosition());
+        var savedCrystal = isMap ? (IPersistable)crystal.Storage.GetType().GetField("mapCrystal", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(crystal.Storage)! : crystal;
+        Assert.Equal(CrystalResult.Success, await savedCrystal.StoreData(StoreMode.StoreOnly, TestContext.Current.CancellationToken));
+        await scope.Crash(false);
+        var snapshots = isMap ? scope.GetSnapshots(scope.StorageDirectory, StorageMap.FileName) : scope.GetSnapshots(scope.DataDirectory, nameof(RecoveryPoints));
+        using (var stream = new FileStream(snapshots[^1], FileMode.Open))
+        {// The process ended while the snapshot was being written.
+            stream.SetLength(stream.Length / 2);
+        }
+
+        control = await scope.Start(Register);
+        Assert.Equal((2, 2), (control.GetCrystal<RecoveryPoints>().Data.Value, await GetPoint(control.GetCrystal<RecoveryPoints>().Data.PointA)));
     }
 
     [Fact]
@@ -218,6 +279,57 @@ public class JournalCapacityTest : JournalCapacityTestBase
 
         ICrystal<RecoveryData>[] Create()
             => Enumerable.Range(0, Count).Select(x => control.CreateCrystal<RecoveryData>(scope.GetConfiguration<RecoveryData>($"data{x}"))).ToArray();
+    }
+
+    [Theory]
+    [InlineData("Deleted")]
+    [InlineData("DeletedStorage")]
+    [InlineData("DeletedAndChanged")] // The temporary data of the deleted crystal is changed.
+    [InlineData("Replaced")] // No snapshot can be loaded, so new data is created.
+    public async Task RecordsOfDeletedDataDoNotKeepFiles(string action)
+    {
+        await using var scope = new RecoveryScope { HasStorage = false, JournalCapacity = 0, JournalFileLength = FileLength, };
+        var control = await scope.Start(x => x.Add<CapacityData>());
+        var configuration = scope.GetConfiguration<RecoveryPoints>("Deleted");
+        if (action == "DeletedStorage")
+        {
+            configuration = configuration with { StorageConfiguration = new SimpleStorageConfiguration(new LocalDirectoryConfiguration(scope.StorageDirectory)), };
+        }
+
+        var crystal = control.CreateCrystal<RecoveryPoints>(configuration);
+        crystal.Data.Value = 1;
+        await SetPoint(crystal.Data.PointA, 1);
+        if (action != "Replaced")
+        {
+            Assert.Equal(CrystalResult.Success, await crystal.Delete());
+        }
+
+        if (action == "DeletedAndChanged")
+        {
+            crystal.Data.Value = 2;
+        }
+
+        control.GetCrystal<CapacityData>().Data.Value = 1;
+        await scope.Crash();
+        if (action == "Replaced")
+        {
+            await File.WriteAllTextAsync(Assert.Single(scope.GetSnapshots(scope.DataDirectory, "Deleted")), "Damaged", TestContext.Current.CancellationToken);
+            control = await scope.Start(x => x.Add<CapacityData>());
+            Assert.Equal(0, control.CreateCrystal<RecoveryPoints>(configuration).Data.Value);
+            await scope.Crash();
+        }
+
+        // Nobody loads the deleted data.
+        control = await scope.Start(x => x.Add<CapacityData>());
+        Assert.Equal(1, control.GetCrystal<CapacityData>().Data.Value);
+        var position = control.Journal!.GetCurrentPosition();
+        for (var i = 2; i <= 4; i++)
+        {
+            control.GetCrystal<CapacityData>().Data.Value = i;
+            await control.Store(TestContext.Current.CancellationToken);
+        }
+
+        Assert.True(control.Journal.GetStartingPosition() >= position);
     }
 
     [Fact]
@@ -531,6 +643,15 @@ public class JournalCapacityRecoveryTest : JournalCapacityTestBase
 
         // The remaining changes are not applied to the previous data, since they depend on the lost ones.
         await File.WriteAllTextAsync(latest, "Damaged", TestContext.Current.CancellationToken);
+        scope.HasBackgroundTask = false;
+        for (var i = 0; i < 3; i++)
+        {// The result is the same if the process ends again before the data has been saved.
+            control = await scope.Start(Register);
+            await AssertPoint(1, 0);
+            await scope.Crash();
+        }
+
+        scope.HasBackgroundTask = true;
         control = await scope.Start(Register);
         await AssertPoint(1, 0);
         await WaitForBackgroundSave(control); // New changes can be restored from now on.
@@ -555,6 +676,78 @@ public class JournalCapacityRecoveryTest : JournalCapacityTestBase
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OlderStorageFileIsRestoredIfTheDataHasNotBeenChangedForALongTime(bool isCrashed)
+    {// The records that follow the older file have been deleted, but none of them changed the data.
+        await using var scope = new RecoveryScope { StorageHistoryFiles = 2, JournalCapacity = 1, JournalFileLength = FileLength, };
+        var control = await scope.Start(Register, false);
+        await SetPoint(control.GetCrystal<RecoveryPoints>().Data.PointA, 1);
+        await control.Store(TestContext.Current.CancellationToken);
+        var previous = Assert.Single(scope.GetStorageFiles());
+        await AddFiles(control, 2 * Megabyte);
+        await control.Store(TestContext.Current.CancellationToken);
+        Assert.True(control.Journal!.GetStartingPosition() > 1);
+        await SetPoint(control.GetCrystal<RecoveryPoints>().Data.PointA, 2);
+        await control.Store(TestContext.Current.CancellationToken);
+        if (isCrashed)
+        {
+            await scope.Crash();
+        }
+        else
+        {
+            await scope.Stop();
+        }
+
+        File.Delete(Assert.Single(scope.GetStorageFiles(), x => x != previous));
+        for (var i = 2; i < 5; i++)
+        {
+            control = await scope.Start(Register, false);
+            Assert.Equal(i, await GetPoint(control.GetCrystal<RecoveryPoints>().Data.PointA));
+            await SetPoint(control.GetCrystal<RecoveryPoints>().Data.PointA, i + 1);
+            await scope.Crash();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecordsAfterTheOlderStorageFileAreKept(bool isMapSaved)
+    {// The latest file has been lost, so the changes in it only exist in the journal until the restored data has been saved.
+        await using var scope = new RecoveryScope { StorageHistoryFiles = 2, JournalCapacity = 1, JournalFileLength = FileLength, };
+        var control = await scope.Start(Register, false);
+        await SetPoint(control.GetCrystal<RecoveryPoints>().Data.PointA, 1);
+        await control.Store(TestContext.Current.CancellationToken);
+        var previous = Assert.Single(scope.GetStorageFiles());
+        await SetPoint(control.GetCrystal<RecoveryPoints>().Data.PointA, 2);
+        await scope.Stop();
+        File.Delete(Assert.Single(scope.GetStorageFiles(), x => x != previous));
+
+        control = await scope.Start(Register, false);
+        var crystal = control.GetCrystal<RecoveryPoints>();
+        using (var dataScope = await crystal.Data.PointA.TryLock())
+        {
+            Assert.Equal(2, dataScope.Data!.First);
+            dataScope.Data.Second = 3;
+        }
+
+        await AddFiles(control, 2 * Megabyte);
+        await scope.LimitJournal();
+        Assert.True(GetSize(control) > Megabyte);
+        if (isMapSaved)
+        {
+            Assert.Equal(CrystalResult.Success, await crystal.Storage.StoreData(StoreMode.StoreOnly, TestContext.Current.CancellationToken));
+        }
+
+        await scope.Crash();
+        control = await scope.Start(Register, false);
+        var data = await control.GetCrystal<RecoveryPoints>().Data.PointA.TryGet();
+        Assert.Equal((2, 3), (data?.First, data?.Second));
+        await control.Store(TestContext.Current.CancellationToken);
+        Assert.InRange(GetSize(control), 1, Megabyte);
+    }
+
     [Fact]
     public async Task UnreadableStorageFileIsRestoredAfterItsRecordsAreDeleted()
     {
@@ -570,7 +763,7 @@ public class JournalCapacityRecoveryTest : JournalCapacityTestBase
         StoragePoint<RecoveryData> point;
         using (new FileStream(Assert.Single(scope.GetStorageFiles()), FileMode.Open, FileAccess.Read, FileShare.None))
         {// The change cannot be applied while the journal is being replayed.
-            control = await scope.Start(Register);
+            control = await scope.Start(Register, false); // The background task would also limit the journal.
             point = control.GetCrystal<RecoveryPoints>().Data.PointA;
             await Assert.ThrowsAsync<IOException>(async () => await point.TryGet());
 
@@ -588,9 +781,11 @@ public class JournalCapacityRecoveryTest : JournalCapacityTestBase
         Assert.Equal(2, await GetPoint(control.GetCrystal<RecoveryPoints>().Data.PointA));
     }
 
-    [Fact]
-    public async Task ChangesFollowingLostRecordsAreNotMerged()
-    {// The supplement and a part of the journal have been lost.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(0)]
+    public async Task ChangesFollowingLostRecordsAreNotMerged(int firstLostFile)
+    {// The supplement and a part of the journal have been lost. The first file has not been deleted because of the capacity, since the journal is small.
         await using var scope = new RecoveryScope { HasStorage = false, };
         var control = await scope.Start(x => x.Add<RecoveryData>());
         var data = control.GetCrystal<RecoveryData>().Data;
@@ -602,7 +797,11 @@ public class JournalCapacityRecoveryTest : JournalCapacityTestBase
         await scope.Crash();
         var files = Directory.GetFiles(scope.JournalDirectory).Order(StringComparer.Ordinal).ToArray();
         Assert.Equal(3, files.Length);
-        File.Delete(files[1]);
+        foreach (var x in files[firstLostFile..2])
+        {
+            File.Delete(x);
+        }
+
         File.Delete(Path.Combine(scope.RootDirectory, CrystalSupplement.DefaultSupplementFileName));
         control = await scope.Start(x => x.Add<RecoveryData>());
         data = control.GetCrystal<RecoveryData>().Data;

@@ -7,12 +7,14 @@ public partial class SimpleJournal
     private class SimpleJournalTask : TaskCore
     {
         private readonly SimpleJournal simpleJournal;
+        private readonly bool isMainOnly; // The backup is written by another task.
         private bool isFailed;
 
-        public SimpleJournalTask(ExecutionRoot root, SimpleJournal simpleJournal)
+        public SimpleJournalTask(ExecutionRoot root, SimpleJournal simpleJournal, bool isMainOnly)
             : base(root.GetCrystalDataGroup(), Process, ExecutionCoreOptions.DelayedStart)
         {
             this.simpleJournal = simpleJournal;
+            this.isMainOnly = isMainOnly;
         }
 
         private static async Task Process(object? parameter)
@@ -31,7 +33,9 @@ public partial class SimpleJournal
             string? error = null;
             try
             {
-                var result = await this.simpleJournal.StoreJournalAsync(mergeBooks, StoreMode.StoreOnly, default).ConfigureAwait(false);
+                var result = this.isMainOnly
+                    ? (await this.simpleJournal.StoreMainAsync(StorageTimeout, default).ConfigureAwait(false)).Result
+                    : await this.simpleJournal.StoreJournalAsync(mergeBooks, default).ConfigureAwait(false);
                 if (result.IsFailure())
                 {
                     error = result.ToString();

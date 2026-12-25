@@ -137,6 +137,15 @@ public sealed partial class CrystalSupplement
             }
         }
 
+        public void RemoveStored<TData>(FileConfiguration fileConfiguration)
+        {
+            var identifier = GetIdentifier<TData>(fileConfiguration);
+            using (this.lockObject.EnterScope())
+            {
+                this.identifierItems.IdentifierChain.FindFirst(identifier)?.Goshujin = default;
+            }
+        }
+
         public bool TryGetStoredJournalPosition<TData>(FileConfiguration fileConfiguration, out ulong journalPosition)
         {
             var identifier = GetIdentifier<TData>(fileConfiguration);
@@ -263,6 +272,11 @@ public sealed partial class CrystalSupplement
             using (this.lockObject.EnterScope())
             {
                 Limit(ref this.obsoleteJournalPosition);
+                foreach (var x in this.identifierItems)
+                {// Snapshots ahead of the journal are saved again at the current position. They must not be regarded as outdated later.
+                    Limit(ref x.JournalPosition);
+                }
+
                 foreach (var x in this.planeItems)
                 {
                     Limit(ref x.LeadingJournalPosition0);
@@ -289,6 +303,7 @@ public sealed partial class CrystalSupplement
     private readonly CrystalControl crystalControl;
     private readonly ILogger logger;
     private int ripCount;
+    private ulong storedHash; // The hash of the data that was written to both files, or 0 if it is not known.
     private Data data = new();
     private ISingleFiler? mainFiler;
     private ISingleFiler? backupFiler;
@@ -358,6 +373,14 @@ public sealed partial class CrystalSupplement
         => this.data.SetLeadingPosition(ref waypoint, leadingJournalPosition);
 
     /// <summary>
+    /// Removes the record that a crystal was saved, because its files have been deleted on purpose. After the next save of the supplement, the missing files are not regarded as lost.
+    /// </summary>
+    /// <typeparam name="TData">The data type of the crystal.</typeparam>
+    /// <param name="fileConfiguration">The snapshot file of the crystal.</param>
+    internal void RemoveStored<TData>(FileConfiguration fileConfiguration)
+        => this.data.RemoveStored<TData>(fileConfiguration);
+
+    /// <summary>
     /// Records that all changes before a journal position are included in the latest snapshots and storage files.<br/>
     /// The supplement must be saved before the journal files are deleted.
     /// </summary>
@@ -366,7 +389,7 @@ public sealed partial class CrystalSupplement
         => this.data.SetObsoletePosition(journalPosition);
 
     /// <summary>
-    /// Limits the leading positions to the current position of a journal that has lost its latest records.<br/>
+    /// Limits the positions of the snapshots to the current position of a journal that has lost its latest records.<br/>
     /// Otherwise, records added before a leading position would be regarded as already reflected in the snapshot.
     /// </summary>
     /// <param name="journalPosition">The current journal position.</param>
@@ -421,7 +444,8 @@ public sealed partial class CrystalSupplement
         }
 
         var ripResult = await this.ripFiler.ReadAsync(0, -1).ConfigureAwait(false);
-        if (ripResult.IsSuccess)
+        var hasRipFile = ripResult.IsSuccess;
+        if (hasRipFile)
         {
             if (Utf8Parser.TryParse(ripResult.Data.Span, out int ripCount, out var consumed) && consumed == ripResult.Data.Memory.Length && ripCount > 0)
             {
@@ -429,11 +453,6 @@ public sealed partial class CrystalSupplement
             }
 
             ripResult.Return();
-            var deleteResult = await this.ripFiler.DeleteAsync().ConfigureAwait(false);
-            if (deleteResult.IsFailure())
-            {
-                return deleteResult;
-            }
         }
         else
         {
@@ -444,21 +463,33 @@ public sealed partial class CrystalSupplement
             }
         }
 
-        if (this.mainFiler is not null &&
-            await LoadSupplementFile(this.mainFiler, this.mainConfiguration?.Path ?? string.Empty).ConfigureAwait(false))
+        var result = await LoadSupplementFile(this.mainFiler, this.mainConfiguration?.Path).ConfigureAwait(false);
+        if (result.IsFailure() && this.backupFiler is not null)
         {
-            return CrystalResult.Success;
+            var backupResult = await LoadSupplementFile(this.backupFiler, this.backupConfiguration?.Path).ConfigureAwait(false);
+            if (backupResult.IsSuccess() || !result.IsUnreadable())
+            {
+                result = backupResult;
+            }
         }
 
-        if (this.backupFiler is not null &&
-            await LoadSupplementFile(this.backupFiler, this.backupConfiguration?.Path ?? string.Empty).ConfigureAwait(false))
-        {
-            return CrystalResult.Success;
+        if (result.IsUnreadable())
+        {// The file may be readable later. It must not be treated as lost, since it would be replaced by the next save.
+            return result;
+        }
+
+        if (hasRipFile)
+        {// Deleted after the supplement has been loaded, so that the shutdown is still clean if the application is started again.
+            var deleteResult = await this.ripFiler.DeleteAsync().ConfigureAwait(false);
+            if (deleteResult.IsFailure())
+            {
+                return deleteResult;
+            }
         }
 
         return CrystalResult.Success;
 
-        async Task<bool> LoadSupplementFile(ISingleFiler filer, string? path)
+        async Task<CrystalResult> LoadSupplementFile(ISingleFiler filer, string? path)
         {
             var pathAndRip = $"'{path}' ({this.ripCount})";
             var fileResult = await filer.ReadAsync(0, -1).ConfigureAwait(false);
@@ -470,7 +501,7 @@ public sealed partial class CrystalSupplement
                     this.data = deserializeResult.Data;
                     this.IsSupplementLoaded = true;
                     this.logger.GetWriter()?.Write(CrystalDataHashed.CrystalSupplement.LoadSuccess, pathAndRip);
-                    return true;
+                    return CrystalResult.Success;
                 }
             }
             finally
@@ -479,7 +510,7 @@ public sealed partial class CrystalSupplement
             }
 
             this.logger.GetWriter()?.Write(CrystalDataHashed.CrystalSupplement.LoadFailure, pathAndRip);
-            return false;
+            return fileResult.IsFailure ? fileResult.Result : CrystalResult.DeserializationFailed;
         }
     }
 
@@ -497,14 +528,23 @@ public sealed partial class CrystalSupplement
                 rentMemory = TinyhandSerializer.SerializeObjectToUtf8RentMemory(this.data);
             }
 
-            if (this.mainFiler is not null)
-            {
-                CheckWrite(await this.mainFiler.WriteAsync(0, rentMemory.ReadOnly).ConfigureAwait(false));
-            }
+            var hash = FarmHash.Hash64(rentMemory.Span);
+            if (hash != this.storedHash ||
+                !await IsStored(this.mainFiler, hash).ConfigureAwait(false) ||
+                !await IsStored(this.backupFiler, hash).ConfigureAwait(false))
+            {// Unchanged files are only written again if they have been deleted or damaged.
+                this.storedHash = 0;
+                if (this.mainFiler is not null)
+                {
+                    CheckWrite(await this.mainFiler.WriteAsync(0, rentMemory.ReadOnly).ConfigureAwait(false));
+                }
 
-            if (this.backupFiler is not null)
-            {
-                CheckWrite(await this.backupFiler.WriteAsync(0, rentMemory.ReadOnly).ConfigureAwait(false));
+                if (this.backupFiler is not null)
+                {
+                    CheckWrite(await this.backupFiler.WriteAsync(0, rentMemory.ReadOnly).ConfigureAwait(false));
+                }
+
+                this.storedHash = hash;
             }
         }
         finally
@@ -519,13 +559,37 @@ public sealed partial class CrystalSupplement
             {
                 var nextRipCount = this.ripCount == int.MaxValue ? 1 : this.ripCount + 1;
                 Utf8Formatter.TryFormat(nextRipCount, rent.AsSpan(), out var written);
-                CheckWrite(await this.ripFiler.WriteAsync(0, rent.AsReadOnlyMemory(0, written)).ConfigureAwait(false));
+                var result = await this.ripFiler.WriteAsync(0, rent.AsReadOnlyMemory(0, written)).ConfigureAwait(false);
+                if (result.IsFailure())
+                {// The file may still be written (e.g. after a timeout), but the next changes are only in the journal. The deletion is executed after the write.
+                    this.ripFiler.DeleteAndForget();
+                }
+
+                CheckWrite(result);
                 this.ripCount = nextRipCount;
             }
             finally
             {
                 rent.Return();
             }
+        }
+
+        static async ValueTask<bool> IsStored(ISingleFiler? filer, ulong hash)
+        {
+            if (filer is null)
+            {
+                return true;
+            }
+
+            var result = await filer.ReadAsync(0, -1).ConfigureAwait(false);
+            if (result.Result == CrystalResult.Aborted)
+            {// The device does not respond, so the time of another attempt would only be added.
+                CheckWrite(result.Result);
+            }
+
+            var isStored = result.IsSuccess && FarmHash.Hash64(result.Data.Span) == hash;
+            result.Return();
+            return isStored;
         }
 
         static void CheckWrite(CrystalResult result)

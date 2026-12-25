@@ -9,8 +9,9 @@ namespace CrystalData.Filer;
 /// Get an instance with <see cref="CrystalControl.ResolveFiler(FileConfiguration)"/>, and call <see cref="PrepareAndCheck(PrepareParam, PathConfiguration)"/> first.<br/>
 /// <b>Reading</b>: call <see cref="CrystalMemoryOwnerResult.Return"/> once after the data has been used.<br/>
 /// <b>Writing</b>: do not change the bytes until the operation has completed. The caller keeps its own reference to pooled memory, and must still return it.<br/>
-/// The operations on one path are executed in the order of the calls; operations on different paths can be executed at the same time.
-/// Failures are returned as <see cref="CrystalResult"/>, not thrown. After a timeout, the result is <see cref="CrystalResult.Aborted"/>, but the operation can still be completed in the background.
+/// The methods can be called by several threads. The operations on one path are executed in the order of the calls; operations on different paths can be executed at the same time.
+/// Failures are returned as <see cref="CrystalResult"/>, not thrown. After a timeout, the result is <see cref="CrystalResult.Aborted"/>, but the operation can still be completed in the background, before the operations on the same path that are called afterwards.<br/>
+/// A local file that has been written can still be in the cache of the operating system. A power failure can then damage it.
 /// </remarks>
 public interface IFiler
 {
@@ -28,10 +29,10 @@ public interface IFiler
     Task<CrystalResult> PrepareAndCheck(PrepareParam param, PathConfiguration configuration);
 
     /// <summary>
-    /// Waits until all queued operations have been completed.
+    /// Waits until the operations that were queued before this call have been completed. Later ones are not waited for.
     /// </summary>
-    /// <param name="terminate"><see langword="true"/> to stop the filer afterwards. It cannot be used again.</param>
-    /// <returns>A task that completes when the queue is empty. Failures of the operations are not reported.</returns>
+    /// <param name="terminate"><see langword="true"/> to stop the filer afterwards. The remaining operations return <see cref="CrystalResult.Aborted"/>, and it cannot be used again.</param>
+    /// <returns>A task that completes when these operations have been completed. Their failures are not reported.</returns>
     Task FlushAsync(bool terminate);
 
     /// <summary>
@@ -39,12 +40,13 @@ public interface IFiler
     /// </summary>
     /// <param name="path">The path of the file.</param>
     /// <param name="offset">The position of the first byte. It is ignored if <paramref name="length"/> is negative.</param>
-    /// <param name="length">The number of bytes, or -1 to read the whole file.</param>
+    /// <param name="length">The number of bytes, or -1 to read the whole file. With 0, Amazon S3 returns a success even if the file does not exist.</param>
     /// <param name="timeout">The maximum time to wait, or <see cref="Timeout.InfiniteTimeSpan"/>.</param>
     /// <returns>
     /// The result and the data. Call <see cref="CrystalMemoryOwnerResult.Return"/> once after a success.<br/>
     /// <see cref="CrystalResult.NotFound"/>: the file does not exist.
-    /// <see cref="CrystalResult.CorruptedData"/> or <see cref="CrystalResult.FileOperationError"/>: the file is shorter than requested, or cannot be read.
+    /// <see cref="CrystalResult.CorruptedData"/>: the file is shorter than requested.
+    /// <see cref="CrystalResult.FileOperationError"/>: the file cannot be read at present.
     /// </returns>
     Task<CrystalMemoryOwnerResult> ReadAsync(string path, long offset, int length, TimeSpan timeout);
 
@@ -87,7 +89,7 @@ public interface IFiler
     Task<CrystalResult> DeleteAsync(string path, TimeSpan timeout);
 
     /// <summary>
-    /// Deletes a directory.
+    /// Deletes a directory after all operations that have been queued before. Do not write files in the directory until this method has completed.
     /// </summary>
     /// <param name="path">The path of the directory.</param>
     /// <param name="recursive">
@@ -105,6 +107,7 @@ public interface IFiler
     /// </summary>
     /// <param name="path">
     /// The directory and a separator, for example <c>Directory/</c>. With a text after the last separator, for example <c>Directory/Prefix</c>, only the names that start with it are listed.
+    /// An empty path is <see cref="CrystalOptions.DataDirectory"/> or the root of the bucket.
     /// </param>
     /// <param name="timeout">The maximum time to wait, or <see cref="Timeout.InfiniteTimeSpan"/>.</param>
     /// <returns>The files and directories. After a failure, the list can be empty or incomplete; use <see cref="TryListAsync(string, TimeSpan)"/> to detect it.</returns>
@@ -115,6 +118,7 @@ public interface IFiler
     /// </summary>
     /// <param name="path">
     /// The directory and a separator, for example <c>Directory/</c>. With a text after the last separator, for example <c>Directory/Prefix</c>, only the names that start with it are listed.
+    /// An empty path is <see cref="CrystalOptions.DataDirectory"/> or the root of the bucket.
     /// </param>
     /// <param name="timeout">The maximum time to wait, or <see cref="Timeout.InfiniteTimeSpan"/>.</param>
     /// <returns>The result, and the files and directories. If the directory does not exist, the result is <see cref="CrystalResult.Success"/>, and the list is empty.</returns>

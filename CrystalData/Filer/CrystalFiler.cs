@@ -1,5 +1,6 @@
 // Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
+using System.Runtime.CompilerServices;
 using Arc;
 
 namespace CrystalData.Filer;
@@ -28,12 +29,19 @@ public class CrystalFiler
         private string prefixFileName = string.Empty; // "File."
         private string extension = string.Empty; // string.Empty or ".extension"
         private string filePath = string.Empty; // "Directory/File.extension"
-        private SortedSet<Waypoint>? waypoints;
+        private List<Waypoint>? waypoints; // Lock:lockObject Sorted
+        private Waypoint unconfirmedWaypoint; // Lock:lockObject The snapshot of a save that has failed in the other location.
+        private Waypoint failedWaypoint; // Lock:lockObject The latest snapshot whose write has failed. Its file may exist nevertheless, so the next snapshot must follow it.
 
         /// <summary>
-        /// Gets a value indicating whether the file without history was found by <see cref="ListData"/>.
+        /// Gets a value indicating whether the file without history was found by <see cref="ListData"/>, or has been loaded or saved.
         /// </summary>
         public bool HasPlainFile { get; private set; }
+
+        /// <summary>
+        /// Gets a value indicating whether the file without history was empty when it was loaded. The process may have ended while the file was being created.
+        /// </summary>
+        public bool IsPlainFileEmpty { get; private set; }
 
         #endregion
 
@@ -69,11 +77,60 @@ public class CrystalFiler
         {
             using (this.lockObject.EnterScope())
             {
-                return this.waypoints == null ? Waypoint.Invalid : this.waypoints.Max; // Invalid if empty
+                var waypoint = this.waypoints is { Count: > 0, } waypoints ? waypoints[^1] : Waypoint.Invalid;
+                return this.failedWaypoint > waypoint ? this.failedWaypoint : waypoint;
             }
         }
 
-        public async Task<CrystalResult> PrepareAndCheck(PrepareParam param, CrystalConfiguration configuration)
+        /// <summary>
+        /// Determines whether this location has the file that contains the data of the specified waypoint.
+        /// </summary>
+        /// <param name="waypoint">The waypoint of the loaded data.</param>
+        /// <param name="isVerified">Whether to read the snapshot. It is deleted if it is not complete.</param>
+        /// <returns><see langword="true"/> if the file exists, or if this is not known because the files cannot be listed or read.</returns>
+        public async ValueTask<bool> HasFile(Waypoint waypoint, bool isVerified = false)
+        {
+            if (this.crystalFiler.HasHistoryFiles)
+            {
+                using (this.lockObject.EnterScope())
+                {
+                    if (this.waypoints is null || this.waypoints.BinarySearch(waypoint) < 0)
+                    {
+                        return false;
+                    }
+                }
+
+                if (isVerified)
+                {
+                    var result = await this.LoadWaypoint(waypoint).ConfigureAwait(false);
+                    result.Return();
+                    if (result.Result == CrystalResult.CorruptedData)
+                    {
+                        this.LogDamagedFile(this.GetFilePath(waypoint), result.Result);
+                        await this.Delete(waypoint).ConfigureAwait(false);
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            return this.HasPlainFile || (await this.ListData().ConfigureAwait(false)).IsFailure() || this.HasPlainFile;
+        }
+
+        /// <summary>
+        /// Records that the save of the specified snapshot has failed in the other location. It is deleted when the next snapshot has been written, so that repeated failures do not fill this location.
+        /// </summary>
+        /// <param name="waypoint">The snapshot in this location.</param>
+        public void SetUnconfirmed(Waypoint waypoint)
+        {
+            using (this.lockObject.EnterScope())
+            {
+                this.unconfirmedWaypoint = waypoint;
+            }
+        }
+
+        public async Task<CrystalResult> PrepareAndCheck(PrepareParam param)
         {
             if (this.rawFiler == null)
             {
@@ -98,13 +155,13 @@ public class CrystalFiler
             return CrystalResult.Success;
         }
 
-        public async Task<CrystalResult> ListData()
+        public async Task<CrystalResult> ListData(bool isRepeated = false)
         {// Prefix/Data.Waypoint.Extension or Prefix/Data.Extension
             if (this.rawFiler == null)
             {
                 return CrystalResult.NotPrepared;
             }
-            else if (this.waypoints != null)
+            else if (this.waypoints != null && !isRepeated)
             {// Already loaded
                 return CrystalResult.Success;
             }
@@ -163,7 +220,7 @@ public class CrystalFiler
 
                     if (Waypoint.TryParse(waypointString, out var waypoint))
                     {// Data.Waypoint.Extension
-                        this.waypoints.Add(waypoint);
+                        this.AddWaypointInternal(waypoint);
                     }
                 }
             }
@@ -171,35 +228,62 @@ public class CrystalFiler
             return CrystalResult.Success;
         }
 
-        public async Task<CrystalResult> Save(BytePool.RentedReadOnlyMemory rentedMemory, Waypoint waypoint)
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        public async ValueTask<CrystalResult> Save(BytePool.RentedReadOnlyMemory rentedMemory, Waypoint waypoint)
         {
             if (this.rawFiler == null)
             {
                 return CrystalResult.NotPrepared;
             }
 
+            CrystalResult result;
             if (!this.crystalFiler.HasHistoryFiles)
             {// Prefix.Extension
-                return await this.rawFiler.WriteAsync(this.GetFilePath(), 0, rentedMemory).ConfigureAwait(false);
-            }
+                result = await this.rawFiler.WriteAsync(this.GetFilePath(), 0, rentedMemory).ConfigureAwait(false);
+                if (result.IsSuccess())
+                {
+                    this.HasPlainFile = true;
+                }
 
-            var path = this.GetFilePath(waypoint);
-            var result = await this.rawFiler.WriteAsync(path, 0, rentedMemory).ConfigureAwait(false);
-            if (result.IsFailure())
-            {
                 return result;
             }
 
+            var path = this.GetFilePath(waypoint);
+            result = await this.rawFiler.WriteAsync(path, 0, rentedMemory).ConfigureAwait(false);
+            if (result.IsFailure())
+            {
+                using (this.lockObject.EnterScope())
+                {
+                    this.failedWaypoint = waypoint;
+                }
+
+                if (!await this.HasFile(waypoint).ConfigureAwait(false))
+                {// An incomplete file may remain.
+                    this.rawFiler.DeleteAndForget(path);
+                }
+
+                return result;
+            }
+
+            Waypoint previousWaypoint;
             using (this.lockObject.EnterScope())
             {
                 this.waypoints ??= new();
-                this.waypoints.Add(waypoint);
+                this.AddWaypointInternal(waypoint);
+                previousWaypoint = this.unconfirmedWaypoint;
+                this.unconfirmedWaypoint = default;
+            }
+
+            if (previousWaypoint.IsValid && !previousWaypoint.Equals(waypoint))
+            {
+                await this.Delete(previousWaypoint).ConfigureAwait(false);
             }
 
             return CrystalResult.Success;
         }
 
-        public async Task<CrystalResult> LimitNumberOfFiles()
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        public async ValueTask<CrystalResult> LimitNumberOfFiles()
         {
             if (this.rawFiler == null)
             {
@@ -220,38 +304,35 @@ public class CrystalFiler
                     return CrystalResult.Success;
                 }
 
-                array = this.waypoints.Take(count).ToArray();
-                foreach (var waypoint in array)
-                {
-                    this.waypoints.Remove(waypoint);
-                }
+                array = new Waypoint[count]; // Usually one
+                this.waypoints.CopyTo(0, array, 0, count);
+                this.waypoints.RemoveRange(0, count);
             }
 
-            var tasks = array.Select(x => this.rawFiler.DeleteAsync(this.GetFilePath(x))).ToArray();
-            var results = await Task.WhenAll(tasks).ConfigureAwait(false);
             var overallResult = CrystalResult.Success;
-            for (var i = 0; i < results.Length; i++)
+            foreach (var x in array)
             {
-                if (results[i].IsSuccess())
+                var result = await this.rawFiler.DeleteAsync(this.GetFilePath(x)).ConfigureAwait(false);
+                if (result.IsSuccess())
                 {
                     continue;
                 }
 
                 if (overallResult.IsSuccess())
                 {
-                    overallResult = results[i];
+                    overallResult = result;
                 }
 
                 using (this.lockObject.EnterScope())
                 {
-                    this.waypoints?.Add(array[i]);
+                    this.AddWaypointInternal(x);
                 }
             }
 
             return overallResult;
         }
 
-        public async Task<(CrystalObjectResult<TData> Result, Waypoint Waypoint, string Path)> LoadLatest<TData>(PrepareParam param, SaveFormat formatHint, TData? singletonData, Waypoint lowerBound = default)
+        public async Task<(CrystalObjectResult<TData> Result, Waypoint Waypoint, string Path)> LoadLatest<TData>(SaveFormat formatHint, TData? singletonData, Waypoint lowerBound = default)
             where TData : class, ITinyhandSerializable<TData>, ITinyhandReconstructable<TData>
         {// Only the snapshots after the lower bound are loaded.
             if (this.rawFiler == null)
@@ -260,15 +341,17 @@ public class CrystalFiler
             }
 
             string path;
+            var failure = CrystalResult.NotFound;
             if (!this.crystalFiler.HasHistoryFiles)
             {// No file history
-                var plainResult = await LoadPlainFile().ConfigureAwait(false);
-                if (plainResult.Result.Result != CrystalResult.NotFound)
+                var plainResult = await LoadPlainFile(false).ConfigureAwait(false);
+                failure = plainResult.Result.Result;
+                if (failure.IsSuccess() || failure.IsUnreadable())
                 {
                     return plainResult;
                 }
 
-                // List data
+                // List data (if the first save after the histories were disabled was interrupted, the file is empty or incomplete, and the snapshots still exist).
                 var listResult = await this.ListData().ConfigureAwait(false);
                 if (listResult.IsFailure())
                 {
@@ -276,8 +359,8 @@ public class CrystalFiler
                 }
             }
 
-            var failure = CrystalResult.NotFound;
             var array = this.GetReverseWaypointArray();
+            var isUnfinished = array.Length > Math.Max(this.crystalFiler.configuration.NumberOfHistoryFiles, 1); // Otherwise, the oldest snapshot would have been deleted after the latest one had been written.
             foreach (var x in array)
             {
                 if (lowerBound.IsValid && x.CompareTo(lowerBound) <= 0)
@@ -290,6 +373,7 @@ public class CrystalFiler
                 if (result.IsSuccess)
                 {// Read successful
                     var invalidData = CrystalResult.CorruptedData;
+                    isUnfinished |= result.Data.IsEmpty;
                     try
                     {
                         if (FarmHash.Hash64(result.Data.Memory.Span) == x.Hash)
@@ -309,8 +393,11 @@ public class CrystalFiler
                     }
 
                     // Checksum mismatch or deserialization error.
+                    this.LogDamagedFile(path, invalidData);
                     _ = this.rawFiler.DeleteAsync(path);
                     this.TryDeleteWaypoint(x);
+                    this.crystalFiler.HasLostSnapshot |= !isUnfinished || invalidData != CrystalResult.CorruptedData;
+                    isUnfinished = false;
                     if (failure == CrystalResult.NotFound)
                     {
                         failure = invalidData;
@@ -323,31 +410,46 @@ public class CrystalFiler
                 else
                 {// The file exists but cannot be read. Try an older snapshot.
                     failure = result.Result;
+                    this.crystalFiler.ReportUnreadable(x, failure);
                     this.crystalFiler.logger.GetWriter(LogLevel.Warning)?.Write($"Failed to read '{path}': {failure}");
                 }
             }
 
-            if (this.crystalFiler.HasHistoryFiles && this.HasPlainFile && failure == CrystalResult.NotFound && !lowerBound.IsValid)
-            {// The data was saved before the histories were enabled.
-                return await LoadPlainFile().ConfigureAwait(false);
+            if (!failure.IsUnreadable() && !lowerBound.IsValid &&
+                (this.crystalFiler.HasHistoryFiles ? this.HasPlainFile : this.IsPlainFileEmpty))
+            {// The data was saved before the histories were enabled (the first snapshot may be incomplete), or the only file is empty.
+                var plainResult = await LoadPlainFile(true).ConfigureAwait(false);
+                if (plainResult.Result.Result != CrystalResult.NotFound)
+                {
+                    return plainResult;
+                }
             }
 
             return (new(failure), Waypoint.Invalid, string.Empty);
 
-            async Task<(CrystalObjectResult<TData> Result, Waypoint Waypoint, string Path)> LoadPlainFile()
+            async Task<(CrystalObjectResult<TData> Result, Waypoint Waypoint, string Path)> LoadPlainFile(bool acceptsEmptyFile)
             {
                 var plainPath = this.GetFilePath();
                 var result = await this.rawFiler.ReadAsync(plainPath, 0, -1).ConfigureAwait(false);
+                this.IsPlainFileEmpty = result.IsSuccess && result.Data.Span.IsEmpty;
                 if (result.IsSuccess)
                 {
+                    if (this.IsPlainFileEmpty && !acceptsEmptyFile)
+                    {
+                        result.Return();
+                        return (new(CrystalResult.NotFound), Waypoint.Invalid, string.Empty);
+                    }
+
                     var hash = FarmHash.Hash64(result.Data.Span);
                     var r = SerializeHelper.TryDeserialize<TData>(result.Data.Span, formatHint, true, singletonData);
                     result.Return();
                     if (r.Data is not null)
                     {// Success
+                        this.HasPlainFile = true;
                         return (new(CrystalResult.Success, r.Data), new(Waypoint.InvalidJournalPosition, hash, 0), plainPath);
                     }
 
+                    this.LogDamagedFile(plainPath, CrystalResult.DeserializationFailed);
                     if (!this.crystalFiler.HasHistoryFiles)
                     {
                         _ = this.rawFiler.DeleteAsync(plainPath);
@@ -371,10 +473,6 @@ public class CrystalFiler
             {
                 return CrystalResult.NotPrepared;
             }
-            else if (this.waypoints == null)
-            {
-                return CrystalResult.NotFound;
-            }
 
             var result = await this.rawFiler.DeleteAsync(this.GetFilePath(waypoint)).ConfigureAwait(false);
             if (result.IsSuccess())
@@ -385,9 +483,34 @@ public class CrystalFiler
             return result;
         }
 
-        public Task<CrystalResult> DeleteAfter(Waypoint waypoint)
+        public async ValueTask<CrystalResult> DeleteAfter(Waypoint waypoint, ulong journalPosition)
         {// The snapshots at the same position are also deleted, since they may be sorted after the specified one.
-            return this.DeleteWhere(x => x.JournalPosition.CircularCompareTo(waypoint.JournalPosition) >= 0 && !x.Equals(waypoint));
+            while (true)
+            {
+                Waypoint? target = null;
+                using (this.lockObject.EnterScope())
+                {
+                    for (var i = (this.waypoints?.Count ?? 0) - 1; i >= 0 && this.waypoints![i].JournalPosition.CircularCompareTo(journalPosition) >= 0; i--)
+                    {
+                        if (!this.waypoints[i].Equals(waypoint))
+                        {
+                            target = this.waypoints[i];
+                            break;
+                        }
+                    }
+                }
+
+                if (target is null)
+                {
+                    return CrystalResult.Success;
+                }
+
+                var result = await this.Delete(target.Value).ConfigureAwait(false);
+                if (result.IsFailure())
+                {
+                    return result;
+                }
+            }
         }
 
         public async Task<CrystalResult> DeleteAll()
@@ -397,11 +520,19 @@ public class CrystalFiler
                 return CrystalResult.NotPrepared;
             }
 
+            // The files are listed again to find those of failed saves, and older snapshots if only the file without history has been loaded.
+            var listResult = await this.ListData(true).ConfigureAwait(false);
+            if (listResult.IsFailure())
+            {
+                return listResult;
+            }
+
             Waypoint[] waypoints;
             using (this.lockObject.EnterScope())
-            {// Waypoints are not listed when a file without history was loaded, but that file must still be deleted.
+            {
                 waypoints = this.waypoints is null ? [] : this.waypoints.ToArray();
                 this.waypoints?.Clear();
+                this.failedWaypoint = default;
             }
 
             var tasks = waypoints.Select(x => this.rawFiler.DeleteAsync(this.GetFilePath(x))).Append(this.rawFiler.DeleteAsync(this.GetFilePath())).ToArray();
@@ -423,7 +554,7 @@ public class CrystalFiler
                 {
                     using (this.lockObject.EnterScope())
                     {
-                        this.waypoints?.Add(waypoints[i]);
+                        this.AddWaypointInternal(waypoints[i]);
                     }
                 }
             }
@@ -434,26 +565,40 @@ public class CrystalFiler
         /// <summary>
         /// Deletes the files saved before the histories were enabled or disabled, so that old data is not loaded after the setting is restored.
         /// </summary>
-        /// <returns>A task that represents the asynchronous operation.</returns>
-        public async Task DeletePreviousFiles()
+        /// <returns><see cref="CrystalResult.Success"/> if there are no such files any more; otherwise, the reason of the failure.</returns>
+        public async Task<CrystalResult> DeletePreviousFiles()
         {
             if (this.rawFiler == null)
             {
-                return;
+                return CrystalResult.NotPrepared;
             }
 
+            var result = CrystalResult.Success;
             if (this.crystalFiler.HasHistoryFiles)
             {
-                if (this.HasPlainFile &&
-                    (await this.rawFiler.DeleteAsync(this.GetFilePath()).ConfigureAwait(false)).IsSuccess())
+                if (this.HasPlainFile)
                 {
-                    this.HasPlainFile = false;
+                    result = await this.rawFiler.DeleteAsync(this.GetFilePath()).ConfigureAwait(false);
+                    this.HasPlainFile = result.IsFailure();
+                }
+
+                return result;
+            }
+
+            result = await this.ListData().ConfigureAwait(false);
+            if (result.IsSuccess())
+            {
+                foreach (var x in this.GetWaypoints())
+                {
+                    result = await this.Delete(x).ConfigureAwait(false);
+                    if (result.IsFailure())
+                    {
+                        break;
+                    }
                 }
             }
-            else if ((await this.ListData().ConfigureAwait(false)).IsSuccess())
-            {
-                await this.DeleteWhere(static x => true).ConfigureAwait(false);
-            }
+
+            return result;
         }
 
         internal Waypoint[] GetWaypoints()
@@ -488,30 +633,8 @@ public class CrystalFiler
             return result;
         }
 
-        private async Task<CrystalResult> DeleteWhere(Func<Waypoint, bool> predicate)
-        {
-            Waypoint[] array;
-            using (this.lockObject.EnterScope())
-            {
-                if (this.waypoints is null)
-                {
-                    return CrystalResult.Success;
-                }
-
-                array = this.waypoints.Where(predicate).ToArray();
-            }
-
-            foreach (var x in array)
-            {
-                var result = await this.Delete(x).ConfigureAwait(false);
-                if (result.IsFailure())
-                {
-                    return result;
-                }
-            }
-
-            return CrystalResult.Success;
-        }
+        private void LogDamagedFile(string path, CrystalResult result)
+            => this.crystalFiler.logger.GetWriter(LogLevel.Error)?.Write(CrystalDataHashed.CrystalFiler.Damaged, path, result.ToString());
 
         private async Task<bool> IsDirectory(string path)
         {
@@ -547,32 +670,39 @@ public class CrystalFiler
         }
 
         private string GetFilePath(Waypoint waypoint)
-        {
-            return $"{this.prefix}{waypoint.ToBase32()}{this.extension}";
+            => string.Create(this.prefix.Length + Waypoint.LengthInBase32 + this.extension.Length, (this.prefix, waypoint, this.extension), static (span, x) =>
+            {
+                x.prefix.CopyTo(span);
+                span = span[x.prefix.Length..];
+                x.waypoint.WriteBase32(span);
+                x.extension.CopyTo(span[Waypoint.LengthInBase32..]);
+            });
+
+        private void AddWaypointInternal(Waypoint waypoint)
+        {// using (this.lockObject.EnterScope())
+            var index = this.waypoints!.BinarySearch(waypoint);
+            if (index < 0)
+            {
+                this.waypoints.Insert(~index, waypoint);
+            }
         }
 
         private void TryDeleteWaypoint(Waypoint waypoint)
         {
             using (this.lockObject.EnterScope())
             {
-                if (this.waypoints is { } waypoints)
+                if (this.waypoints?.BinarySearch(waypoint) is >= 0 and var index)
                 {
-                    waypoints.Remove(waypoint);
+                    this.waypoints.RemoveAt(index);
                 }
             }
         }
 
         private Waypoint[] GetReverseWaypointArray()
         {
-            using (this.lockObject.EnterScope())
-            {
-                if (this.waypoints == null)
-                {
-                    return Array.Empty<Waypoint>();
-                }
-
-                return this.waypoints.Reverse().ToArray();
-            }
+            var array = this.GetWaypoints();
+            Array.Reverse(array);
+            return array;
         }
     }
 
@@ -587,7 +717,9 @@ public class CrystalFiler
     private CrystalConfiguration configuration;
     private Output? main;
     private Output? backup;
-    private bool hasPreviousFiles; // Whether the data was loaded from the files saved before the histories were enabled or disabled.
+    private bool hasPreviousFiles; // Whether there may be files saved before the histories were enabled or disabled.
+    private bool isLatestFileCurrent; // Whether the latest data is in the files of the current setting, so that the previous files are not necessary.
+    private (Waypoint Waypoint, CrystalResult Result) unreadable; // The latest snapshot that exists but could not be read.
 
     /// <summary>
     /// Gets a value indicating whether each save writes a new file, see <see cref="CrystalConfiguration.NumberOfHistoryFiles"/>.
@@ -595,6 +727,21 @@ public class CrystalFiler
     public bool HasHistoryFiles => this.configuration.HasHistoryFiles;
 
     internal Output? Main => this.main;
+
+    /// <summary>
+    /// Gets the latest snapshot that could not be read, and the reason, if it is newer than the loaded one. Otherwise, the result is <see cref="CrystalResult.Success"/>.
+    /// </summary>
+    internal (Waypoint Waypoint, CrystalResult Result) SkippedSnapshot { get; private set; }
+
+    /// <summary>
+    /// Gets a value indicating whether a snapshot that had been saved was damaged. A snapshot is not included if the process ended while it was being written.
+    /// </summary>
+    internal bool HasLostSnapshot { get; private set; }
+
+    /// <summary>
+    /// Gets a value indicating whether the loaded data is missing in the main location or in the backup location, e.g. because the backup was added later. The next save writes it to both.
+    /// </summary>
+    internal bool IsIncomplete { get; private set; }
 
     #endregion
 
@@ -621,7 +768,7 @@ public class CrystalFiler
 
         // Output
         this.main ??= new(this, this.configuration.FileConfiguration);
-        var result = await this.main.PrepareAndCheck(param, this.configuration).ConfigureAwait(false);
+        var result = await this.main.PrepareAndCheck(param).ConfigureAwait(false);
         if (result.IsFailure())
         {
             return result;
@@ -630,7 +777,7 @@ public class CrystalFiler
         if (this.configuration.BackupFileConfiguration != null)
         {
             this.backup ??= new(this, this.configuration.BackupFileConfiguration);
-            result = await this.backup.PrepareAndCheck(param, this.configuration).ConfigureAwait(false);
+            result = await this.backup.PrepareAndCheck(param).ConfigureAwait(false);
             if (result.IsFailure())
             {
                 return result;
@@ -646,6 +793,8 @@ public class CrystalFiler
             }
         }
 
+        // Without histories, the snapshots are listed when they are deleted.
+        this.hasPreviousFiles = !this.HasHistoryFiles || this.main.HasPlainFile || this.backup?.HasPlainFile == true;
         return result;
     }
 
@@ -666,20 +815,21 @@ public class CrystalFiler
         if (this.backup is not null)
         {
             var backupResult = await this.backup.Save(rentedMemory, waypoint).ConfigureAwait(false);
+            if (result.IsSuccess() != backupResult.IsSuccess())
+            {
+                (result.IsSuccess() ? this.main : this.backup).SetUnconfirmed(waypoint);
+            }
+
             if (result.IsSuccess())
             {
                 result = backupResult;
             }
         }
 
-        if (this.hasPreviousFiles && result.IsSuccess())
+        if (result.IsSuccess())
         {
-            this.hasPreviousFiles = false;
-            await this.main.DeletePreviousFiles().ConfigureAwait(false);
-            if (this.backup is not null)
-            {
-                await this.backup.DeletePreviousFiles().ConfigureAwait(false);
-            }
+            this.isLatestFileCurrent = true;
+            await this.DeletePreviousFiles().ConfigureAwait(false);
         }
 
         return result;
@@ -721,8 +871,15 @@ public class CrystalFiler
     public async Task<(CrystalObjectResult<TData> Result, Waypoint Waypoint, string Path)> LoadLatest<TData>(PrepareParam param, SaveFormat formatHint, TData? singletonData)
         where TData : class, ITinyhandSerializable<TData>, ITinyhandReconstructable<TData>
     {
+        this.unreadable = default;
+        this.HasLostSnapshot = false;
         var result = await this.LoadLatestInternal(param, formatHint, singletonData).ConfigureAwait(false);
-        this.hasPreviousFiles = result.Result.IsSuccess && result.Waypoint.IsValid != this.HasHistoryFiles;
+        this.isLatestFileCurrent = result.Result.IsSuccess && result.Waypoint.IsValid == this.HasHistoryFiles;
+        this.SkippedSnapshot = result.Result.IsSuccess && this.unreadable.Waypoint > result.Waypoint && (this.HasHistoryFiles || !this.isLatestFileCurrent)
+            ? this.unreadable
+            : default; // Without histories, a snapshot is always older than the file.
+        this.IsIncomplete = this.isLatestFileCurrent && this.backup is not null &&
+            !(await this.main!.HasFile(result.Waypoint).ConfigureAwait(false) && await this.backup.HasFile(result.Waypoint, !this.CrystalControl.CrystalSupplement.IsRip).ConfigureAwait(false)); // The previous process may have ended while the backup was being written.
         return result;
     }
 
@@ -769,16 +926,49 @@ public class CrystalFiler
     /// Deletes the snapshots that would be loaded instead of the specified one.
     /// </summary>
     /// <param name="waypoint">The snapshot of the latest data.</param>
+    /// <param name="journalPosition">The journal position from which the other snapshots are deleted, usually the position of the snapshot.</param>
     /// <returns>The first deletion failure, or success.</returns>
-    internal async Task<CrystalResult> DeleteAfter(Waypoint waypoint)
+    internal async Task<CrystalResult> DeleteAfter(Waypoint waypoint, ulong journalPosition)
     {
-        var result = this.main is null ? CrystalResult.Success : await this.main.DeleteAfter(waypoint).ConfigureAwait(false);
+        var result = this.main is null ? CrystalResult.Success : await this.main.DeleteAfter(waypoint, journalPosition).ConfigureAwait(false);
         if (result.IsSuccess() && this.backup is not null)
         {
-            result = await this.backup.DeleteAfter(waypoint).ConfigureAwait(false);
+            result = await this.backup.DeleteAfter(waypoint, journalPosition).ConfigureAwait(false);
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Deletes the files saved before the histories were enabled or disabled, unless they contain the latest data. After a failure, the next call tries it again.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous operation.</returns>
+    internal async ValueTask DeletePreviousFiles()
+    {
+        if (!this.hasPreviousFiles || !this.isLatestFileCurrent || this.main is null)
+        {
+            return;
+        }
+
+        var result = await this.main.DeletePreviousFiles().ConfigureAwait(false);
+        if (this.backup is not null)
+        {
+            var backupResult = await this.backup.DeletePreviousFiles().ConfigureAwait(false);
+            if (result.IsSuccess())
+            {
+                result = backupResult;
+            }
+        }
+
+        this.hasPreviousFiles = result.IsFailure();
+    }
+
+    private void ReportUnreadable(Waypoint waypoint, CrystalResult result)
+    {
+        if (result.IsUnreadable() && waypoint > this.unreadable.Waypoint)
+        {
+            this.unreadable = (waypoint, result);
+        }
     }
 
     private async Task<(CrystalObjectResult<TData> Result, Waypoint Waypoint, string Path)> LoadLatestInternal<TData>(PrepareParam param, SaveFormat formatHint, TData? singletonData)
@@ -796,7 +986,7 @@ public class CrystalFiler
             var backupLatest = this.backup.GetLatestWaypoint();
             if (backupLatest > mainLatest)
             {// Backup ahead
-                var resultBackup = await this.backup.LoadLatest<TData>(param, formatHint, singletonData).ConfigureAwait(false);
+                var resultBackup = await this.backup.LoadLatest<TData>(formatHint, singletonData, mainLatest).ConfigureAwait(false);
                 if (resultBackup.Result.IsSuccess)
                 {
                     if (await param.Query.LoadBackup(resultBackup.Path).ConfigureAwait(false) == UserInterface.YesOrNo.Yes)
@@ -810,22 +1000,24 @@ public class CrystalFiler
             }
         }
 
-        var result = await this.main.LoadLatest<TData>(param, formatHint, singletonData).ConfigureAwait(false);
+        var result = await this.main.LoadLatest<TData>(formatHint, singletonData).ConfigureAwait(false);
         if (this.backup is null)
         {
             return result;
         }
 
-        if (result.Result.IsFailure ||
+        var isReplaceable = !this.HasHistoryFiles && (result.Waypoint.IsValid || this.main.IsPlainFileEmpty); // A snapshot saved before the histories were disabled is older than a file without history.
+        if (result.Result.IsFailure || isReplaceable ||
             (useLaterBackup && this.backup.GetLatestWaypoint() > result.Waypoint))
         {// Load backup (the latest snapshots of Main are missing or invalid)
-            var resultBackup = await this.backup.LoadLatest<TData>(param, formatHint, singletonData, result.Waypoint).ConfigureAwait(false);
+            var resultBackup = await this.backup.LoadLatest<TData>(formatHint, singletonData, result.Waypoint).ConfigureAwait(false);
             if (resultBackup.Result.IsSuccess)
             {// Backup restored
                 await RestoreMain(resultBackup.Waypoint, resultBackup.Path).ConfigureAwait(false);
                 return resultBackup;
             }
-            else if (result.Result.IsFailure && !result.Result.Result.IsUnreadable())
+            else if ((result.Result.IsFailure && !result.Result.Result.IsUnreadable()) ||
+                (isReplaceable && resultBackup.Result.Result.IsUnreadable()))
             {
                 return resultBackup;
             }
@@ -836,7 +1028,7 @@ public class CrystalFiler
         async Task RestoreMain(Waypoint waypoint, string path)
         {// Save the loaded backup also to Main.
             await this.backup.CopyTo(this.main, waypoint).ConfigureAwait(false);
-            this.logger.GetWriter(LogLevel.Warning)?.Write(string.Format(HashedString.Get(CrystalDataHashed.CrystalFiler.BackupLoaded), path));
+            this.logger.GetWriter(LogLevel.Warning)?.Write(CrystalDataHashed.CrystalFiler.BackupLoaded, path);
         }
     }
 }

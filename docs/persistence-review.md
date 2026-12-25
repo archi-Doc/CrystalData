@@ -1,105 +1,217 @@
 # Persistence review
 
-Reviewed on 2026-12-24 with .NET SDK 11.0.101 on Windows x64 and Linux x64 (WSL). The [previous review](#previous-review-2026-10-06) follows.
+This report describes how CrystalData keeps saved data safe, what was corrected in version 0.57.0, and which limits remain (state: 2026-12-25). In the tables, "new version" means 0.57.0. The [README](https://github.com/archi-Doc/CrystalData/blob/main/README.md#saving-and-shutdown) describes the behavior for users of the library.
 
-## Scope
+- [Guarantees](#guarantees)
+- [Corrections since 0.56.0](#corrections-since-0560)
+- [Changed behavior and API](#changed-behavior-and-api)
+- [Journal records and compatibility](#journal-records-and-compatibility)
+- [Tests](#tests)
+- [Remaining limits](#remaining-limits)
+- [Earlier versions](#earlier-versions)
 
-All code of the `CrystalData` project was reviewed after the update to .NET 11 and to the latest packages. The focus was on changes that could be lost by a crash, by a failed read or write, or because the data was changed while it was being saved. Existing commented-out code was preserved.
+## Guarantees
 
-## Corrections
-
-| Area | Corrected behavior |
+| Guarantee | How it is achieved |
 | --- | --- |
-| Journal replay | Registering a new crystal or losing a journal file no longer prevents the replay of unrelated changes. The replay ends at the position reached before the crash, and the changes made by it are never recorded again. Crystals added after `PrepareAndLoad` are recovered when they are loaded. Positions ahead of a journal that lost its latest records are corrected. |
-| Storage points | Changes made after the storage map was saved are recovered, including auxiliary files written later and points that were locked or not saved with the map. A change made during a save is detected, and is saved again or replayed. Data embedded in the crystal is queued for saving when it changes. |
-| Obsolete files | A file replaced by a save is deleted only after the metadata or journal records that no longer refer to it have been saved. |
-| Unreadable data | A file or object that exists but cannot be read, such as a locked file, is reported as a failure that can be retried. It is not replaced with default data. |
-| Damaged data | Damaged storage metadata is restored from the previous snapshot and the journal. Damaged or lost auxiliary files are restored from the backup, or from their histories and the journal. |
-| Backups | Data loaded from a backup, including journal files, is also restored to the primary location. `CrystalOptions.GlobalStorage` uses the default backup directory. |
-| Histories | Existing data is taken over when `NumberOfHistoryFiles` is changed to or from zero. |
-| Releases | A suspended or failed release no longer leaves a collection closed to new writers. |
-| Background saves | The journal task continues after an exception. Failed automatic saves are retried after `SaveDelay`, and failed releases once per second. Committed changes of `RepeatableRead` collections, and metadata without a journal, are saved after `SaveDelay`. |
-| Shutdown | The clean-shutdown marker is omitted while changes exist only in the journal. Locked data is retried at short intervals first. |
-| Storage preparation | A storage that could not be prepared is prepared again at the next access. |
-| Diagnostics | `TestAllJournals` no longer affects live data, auxiliary files, or the journal. |
+| **A save does not damage the previous data.** | Snapshots (with `NumberOfHistoryFiles` of at least 1) and storage files are always new files, whose content is checked by a hash. The replaced file is deleted after the new one can be found: a snapshot after the next one has been written, a storage file after its successor has been recorded in the saved journal or metadata. |
+| **After a crash, all journaled changes are restored**, except those of about the last second. | Each change is recorded with its position in the journal. A snapshot and a storage file contain the position from which the records are applied to them. |
+| **Restored data is a state that existed.** | If a change is missing in the journal, later changes of the same data are not applied to an older version. A missing change is found by its position, by a gap between the files, or by a [mark](#journal-records-and-compatibility). The journal records each property, so only the first changes of the last lock can be restored. |
+| **Data that exists but cannot be read is not replaced.** | "Does not exist", "is damaged", and "cannot be read at present" are different results. In the last case, `PrepareAndLoad` or the access fails, and can be repeated. This also applies to the supplement file, the journal, and directories that disappear. |
+| **One failure does not affect other data.** | A failed save, a locked storage point, or an unavailable backup does not prevent other data from being saved. The failure is reported at the end, and the save is repeated. |
+| **A committed change is not lost during a release.** | Data is saved before its `RepeatableRead` collections are closed, and is only removed from memory if it has not changed since it was serialized, except after `TimeoutUntilForcedRelease`. |
+| **Files are deleted only if they are not needed.** | Journal files are deleted after all changes in them have been saved. The files that a restored older version depends on are kept, too. Storage files that a crash has left are only deleted if no metadata, journal file, or storage file is missing. |
+| **Data that is moved to a storage always has a valid copy.** | The parent refers to the new storage point only after its file has been written, or its data has been recorded in the journal. |
+| **A clean shutdown is only reported if everything was saved.** | The mark is omitted if changes exist only in the journal, or if a crystal could not be loaded after a crash. The next start then applies the journal. |
 
-Version 0.51.0 with Tinyhand 0.148.1 could not start after a crash if the same member of a storage point had been changed twice since its last save: the replayed changes were recorded again, so the replay never ended and the journal grew until the disk was full. The updated Tinyhand no longer records replayed members. Independently of it, the replay range is now fixed in advance, and nothing is recorded during a replay.
+## Corrections since 0.56.0
 
-## API changes
+The defects were found by reading the code, by randomized tests with injected failures, and by terminating real processes. Each correction of the behavior has a regression test, except for a few details that only the randomized tests cover. Defects that only existed between two development steps are not listed.
 
-- Removed the unused `CrystalFiler.Delete(Waypoint)` and `CrystalFiler.DeleteAfter(ulong)`, and `CrystalData.Filer.ReadOnlyMemoryStream`, which is replaced with `System.IO.ReadOnlyMemoryStream` of .NET 11.
-- Added `IFiler.TryListAsync`, which reports a failure instead of returning an incomplete list.
+### Data loss
 
-## Allocation and speed
-
-Internal storage and filer operations use pooled asynchronous state, and the normalized path of a file operation is created once. The following values compare 0.51.0 with this version. Both ran on .NET 11 with 2,000 storage points, a journal, and local files; each value is the best of six runs.
-
-| Operation | Time | Allocation |
-| --- | ---: | ---: |
-| Change a journaled member | 47 → 53 ns | 0 → 0 B |
-| Lock a loaded storage point and change it | 127 → 134 ns | 8 → 8 B |
-| Get a loaded storage point | 21 → 21 ns | 0 → 0 B |
-| Save a new storage point | 307 → 305 µs | 2,985 → 1,814 B |
-| Save a changed storage point | 277 → 299 µs | 3,897 → 2,409 B |
-| Load a storage point | 58 → 54 µs | 2,979 → 2,042 B |
-
-A change takes a few nanoseconds longer, because a memory barrier ensures that a change made during a save is not missed. Saves and loads are dominated by the file system, and their times vary by about 10% between runs.
-
-## Regression coverage
-
-New tests restart the control on the same files after a simulated crash, and cover recovery of crystals and storage points, unreadable and damaged files, backups, histories, failed saves and releases, background tasks, dynamic crystals, S3 operations with an in-process server, console queries, and the local filer. `RandomRecoveryTest` compares the data restored after random operations with the expected data.
-
-## Verification results
-
-- Release solution build: **0 warnings, 0 errors**.
-- Full test suite: **307 passed, 0 failed, 0 skipped** on both Windows x64 and Linux x64. The baseline had 114 passing tests.
-- `RandomRecoveryTest` with 20 seeds per case passed on both systems.
-- Windows x64 NativeAOT publish succeeded without warnings. Running QuickStart twice printed `Id: 0 → 1` and `Id: 1 → 2`.
-
-Coverage was collected from the Release build with `dotnet-coverage`. Package rates include Tinyhand/ValueLink generated code. The hand-written line metric unions hits by source file and line number, excluding `obj` paths.
-
-| Metric | Before | After |
-| --- | ---: | ---: |
-| CrystalData package line coverage | 60.85% | 81.63% |
-| CrystalData package branch coverage | 52.61% | 73.40% |
-| Hand-written line coverage | 74.18% (3,717 / 5,011) | 93.53% (5,206 / 5,566) |
-
-Selected hand-written file coverage:
-
-| File | Before | After |
-| --- | ---: | ---: |
-| `CrystalControl.cs` | 72.37% | 95.83% |
-| `CrystalObject.cs` | 80.37% | 94.03% |
-| `StorageControl.cs` | 78.59% | 97.61% |
-| `StorageMap.cs` | 78.33% | 91.51% |
-| `StorageObject.cs` | 85.75% | 91.70% |
-| `StoragePoint.cs` | 78.49% | 96.43% |
-| `CrystalFiler.cs` | 74.32% | 93.02% |
-| `LocalFiler.cs` | 76.62% | 92.02% |
-| `S3Filer.cs` | 0.00% | 85.06% |
-| `SimpleJournal.cs` | 88.44% | 95.60% |
-| `SimpleStorage.cs` | 73.77% | 94.66% |
-| `RsCoder.cs` | 67.74% | 89.52% |
-| `CrystalDataQueryDefault.cs` | 2.33% | 94.87% |
-
-Coverage gaps remain in guards against use before preparation, cancellation, the hardware-specific paths of `RsCoder`, and guards against malformed journals. These measurements describe exercised code, not proof that all races or corruption scenarios are excluded.
-
-## Later changes
-
-The sections above describe version 0.52.0. Later versions changed the following behavior:
-
-| Version | Change |
+| Situation | Before |
 | --- | --- |
-| 0.54.0 | The capacity of the journal is enforced. A file is deleted only after all changes in it have been saved in snapshots and storage files. Changes in the journal are also kept if the application saves its data after a failed start. |
-| 0.55.0 | A journal file that is required, but cannot be read, is reported as a failure that can be retried, like a snapshot. The data is not accessible and not saved until the file has been read. A damaged journal file affects only the data that depends on it. |
-| 0.55.0 | Automatic saves no longer wait for locked storage points. A cancellation ends the wait of `Store` for a locked storage point, and the metadata of the data that has already been saved is still written. |
-| 0.55.0 | Storage files that a crash has left without a record in the metadata are deleted after the next start. They are kept if metadata, journal files, or storage files have been lost, or if they were written shortly before the start. |
-| 0.55.0 | Removed API without effect: `CrystalSource`, `CrystalSourceAndResult`, `YesOrNoOrYesToAll`, `StoragePointState`, `AddStorageResult.DuplicatePath` and `NoStorageKey`, `StorageId.Extension` and `Empty`, `CrystalOptions.SaveInterval`, `StorageControl.SaveInterval`, `ICrystalDataQuery.NoSupplementFile` and `InconsistentJournal`, and the parameter of `StoragePoint.AddToSaveQueue`. |
-| 0.56.0 | Data that is moved from its parent to a storage is recorded in the journal or written to a file at once, and the previous version of the parent is kept until then. Data is moved if a storage is added to the configuration of a crystal, or if a type becomes structural. Before, a crash during or shortly after the move could lose the data. If there were more crystals than `MaxConcurrentUnloads`, a normal shutdown could also lose data that was still stored in a crystal. |
+| Data with more than 64 MiB, 2,097,152 elements in a collection, or 256 nested levels | It was saved, but could not be loaded. |
+| A journal file was missing | The changes in the files before it were lost, too. |
+| A damaged journal file that was no longer needed | After the next crash, all changes of that session were lost. |
+| The journal had reached its capacity, and the process ended during the first save of a session, or the latest snapshot or storage file of data that had not changed for a long time was lost | Changes that the journal contained were not restored. |
+| One of two journal directories failed | New changes were not written to the other one. |
+| A crash while data was being moved to a storage that could not be written | The moved data was lost. |
+| A storage file was missing or incomplete after a crash, and the journal restored its data | The restored data was not saved again, not even by `Store`. It was lost at the next start, or replaced with an older version. |
+| The latest storage file was lost, and the process crashed later | The valid older file, or the journal files that it depended on, could have been deleted. If there was no older file, new changes could not be restored. |
+| The process ended while a snapshot was being written to the backup | The incomplete backup was not written again until the data changed. If the main files were lost, older data was loaded. |
+| Another program locked the latest snapshot or storage metadata at the start | Older data was used, and replaced the latest data. |
+| Another program locked the supplement file at the start | It was treated as missing, so that `RequiredForLoading` had no effect. |
+| A new storage point was used while the object that contains it was being released, or a storage point in its data while another thread loaded this data | The change was lost, or existing data was replaced with new data. |
+| Two threads used a storage point for the first time at the same moment, while its data was being moved to a storage | The data could be missing in the list of the data in memory, so that `Store` and `StoreAndRip` did not save its changes. |
+| A storage point was being loaded when `StoreAndRip` started | It could be locked and changed after everything had been saved, so that the change was lost. |
+| Data was changed while `StoreAndRelease` removed it, or a crystal was also registered as a singleton | The change was lost. |
+| The system clock was set forward while `StoreAndRelease` or `StoreAndRip` waited for a writer of a collection | The collection was released before `TimeoutUntilForcedRelease`, so that the writer could not commit. |
+| A crystal that is created at run time could not be loaded before a clean shutdown, or its snapshot was newer than the saved journal | Its changes were lost. The same applied to crystals with `isUnmanaged: true`. |
+| A crystal that is created at run time was deleted, and then configured again | `Store` and `StoreAndRip` did not save it. |
+| `StoreAndRip` failed with a timeout while it wrote the mark of a clean shutdown | The mark could appear later, so the next start ignored the journal. |
+| One object could not be saved | Other objects, and the journal, were not saved in the same call. |
+| Two crystals used the same storage directory, but its path was written differently | The metadata of one storage replaced that of the other one, so that the storage points of one crystal had no data at the next start. |
+| `crystal.Delete()` with a storage in `DataDirectory` | All files in `DataDirectory` were deleted. |
+| `crystal.Delete()` with a storage that other crystals use | Data that they saved later was not found after a crash. |
+| The first save after `NumberOfHistoryFiles` had been changed to or from 0 was interrupted | The data of the previous setting was not loaded. |
+| `NumberOfHistoryFiles` was changed to 0 after a crash | The changes in the journal were not restored. |
+| `Set`, `DeleteData`, or a factory changed a storage point without a storage | The change was saved with the next change of the crystal, or after `SaveInterval`. |
+| A journal in `DataDirectory` itself, or data in the root of an S3 bucket | It was not found at the next start. |
 
-If a crash also loses the latest records of the journal, a file can remain that is listed in the index of the storage, but does not belong to a storage point. Such files are not deleted, because applications can add files to the index with `IStorage`.
+### Wrong data
 
-## Reproduction
+| Situation | Before |
+| --- | --- |
+| A change of more than 16 KB, followed by a crash before the next save | Later changes were applied to data without the large change. |
+| A crash lost records that a snapshot already contained, and this snapshot was damaged later | The older snapshot was combined with later changes. |
+| The rebuild of an older snapshot failed halfway | Records were applied twice, which is wrong for custom records such as counters. Custom records of a crystal's own object were skipped. |
+| Changes that a clean shutdown had given up | They returned after a later crash, or after the loss of a later file, mixed with new changes. |
+| The latest storage file was lost, and the process ended before the restored data had been saved | Later changes were applied to the older file, without the changes in between. |
+| The supplement file and the first journal file were lost | Later changes were applied to older data. |
+| A save failed in one location, or reported a failure although the file existed | Its snapshot could be loaded instead of a later one. |
+| `SaveFormat` was changed to `Utf8` | A binary snapshot could be read as text, with wrong values. |
+| Loading into a singleton failed, or a crystal was deleted | Members kept old values. |
+| `MonoData` was cloned | The copy was empty. |
+| The data of a storage point without a storage could not be serialized | The crystal was saved with incomplete data. |
+| A snapshot was taken while a generated property was being set | The change could be missing, although the snapshot was regarded as newer. Tinyhand 0.153.0 assigns the value before it adds the record. |
+
+### Failed start
+
+- With `useQuery: true`, the next start after `crystal.Delete()` asked about the deleted files. `LoadAllCrystals` failed as soon as a crystal had been deleted.
+- After the journal had lost its latest records, intact data was reported as lost.
+- A corrected or replaced access key of S3 was only used after a restart. A storage file in S3 that was too short caused an exception at each access, instead of the use of the previous version.
+- The log did not contain which directory or bucket could not be used, and why, or which snapshots were damaged.
+
+### Blocked application
+
+- After a failed or canceled release, `RepeatableRead` collections could stay closed for writers. `StoreAndRelease` and `StoreAndRip` waited forever for a writer of a collection in a storage point.
+- `StoreAndRelease` and `StoreAndRip` did not end while other threads loaded storage points. They and `Store` also waited as long as file operations were added.
+- Objects that could not be released delayed the saves of others. Many failing crystals with `SaveDelay = 0` were saved again in a loop without a pause.
+- The journal waited for the files of moved data, and for a backup that did not respond.
+- `DeleteData(forceDeleteAfter)` waited for the scope of the storage point itself. A save that was called through `IStructuralObject` could block a synchronization context.
+- `crystal.Delete()` failed if a file in the storage was being written at the same time.
+
+### Leaked files
+
+- While one location failed, each attempt left another snapshot in the other one.
+- Files of the previous `NumberOfHistoryFiles` setting stayed if their deletion failed once.
+- The journal was not limited after a file had been damaged, or a crystal had been deleted.
+- Unlisted storage files were never deleted again if a process had ended while the metadata of the storage was being written, or in the first second of a new storage. They also stayed because of data that was still being moved, or if they were only in the backup.
+- Storage points and files that were saved, added, or deleted less than about a second before a crash could stay in the metadata, although nothing referred to them. The same applied to a new storage point that was deleted while another thread used it.
+- Empty journal files, which a crash can leave, were not deleted. On Linux, a terminated process can also leave a part of the last journal file. It was regarded as damaged, so unlisted storage files were never deleted again. It is now deleted: its records were never reported as saved.
+- Crystals without a file were written to `DefaultBackupDirectory`. Existing files of this kind are not deleted.
+
+### Performance
+
+- Access to storage points in memory takes no global lock, so that it scales with the number of threads.
+- Storage points are saved by four tasks at the same time. A background save of a crystal does not serialize its unchanged storage points.
+- File operations, snapshots, and journal records allocate less. An unchanged supplement file is not written again.
+- The journal is read in parts of at most 16 MB, and a merged file is not written again by each merge.
+- `RsCoder` decodes long shards in blocks, and `MonoData` replaces a value without an allocation.
+
+Median of 8 alternating runs of both versions (`Benchmark -- quick`) on the same computer:
+
+| Operation | 0.56.0 | New version |
+| --- | ---: | ---: |
+| Change a journaled property | 48 ns, 0 B | 33 ns, 0 B |
+| Get the data of a storage point in memory | 21.7 ns, 0 B | 4.0 ns, 0 B |
+| Lock a storage point in memory and change it | 124 ns, 0 B | 80 ns, 0 B |
+| Load a storage point from its file | 66 µs, 1,906 B | 68 µs, 1,386 B |
+| Save a changed storage point | 246 µs, 1,419 B | 246 µs, 962 B |
+| Save a new storage point | 252 µs, 1,850 B | 253 µs, 1,402 B |
+| Save a small crystal after a change | 380 µs, 3,723 B | 383 µs, 1,950 B |
+| `Store` after changing 100 of 2,000 storage points | 29.5 ms, 317 KB | 12.6 ms, 229 KB |
+| Record 1,000 changes, and save the journal | 355 µs, 2,937 B | 360 µs, 2,520 B |
+
+Saving a crystal after a storage point in it was added or deleted takes about 45 % longer than with 0.56.0 (0.94 ms instead of 0.65 ms), because the journal is saved before it.
+
+## Changed behavior and API
+
+| Area | Change |
+| --- | --- |
+| Start | `PrepareAndLoad` returns a failure if the latest snapshot, the storage metadata, or the supplement file exists but cannot be read, unless the backup or the journal contains the latest data. |
+| Automatic saves | Data with a change of more than 16 KB is saved within about a second. A crystal that is changed in this way all the time is written about once per second. |
+| Automatic saves | Changes of storage points that are not detected are saved once per `SaveInterval`, not with each automatic save of the crystal. `crystal.AddToSaveQueue()` does not include them: use `point.AddToSaveQueue()`. |
+| Automatic saves | A storage point that was restored from an older file is saved within about a second. Until then, the journal can exceed its capacity. |
+| Storage points | A storage point that is used for the first time after the object that contains it has been released returns `Obsolete`. Before, its data was lost. The same applies to storage points of a deleted crystal. |
+| All saves | The journal is saved before a crystal with a storage if storage points have been added or deleted, and before the metadata of the storage also if files have been added. A save can therefore write an additional small journal file. It does not wait longer than `FilerTimeout` for a journal that does not respond. |
+| Storage points | `DeleteData` throws an `IOException` if the file cannot be read, and can be called again. `forceDeleteAfter` also ignores the scope of the storage point itself. |
+| Releases | `TimeoutUntilForcedRelease` also applies to collections in storage points. A crystal that is registered as a singleton is saved, but stays in memory. |
+| Releases | `StoreAndRelease` and `StoreAndRip` do not wait for storage points that other threads load in the meantime. This data stays in memory. |
+| Shutdown | A storage point that is being loaded when `StoreAndRip` starts returns `Shutdown`. |
+| Deletion | `crystal.Delete()` deletes only the files of the storage if its directory contains `DataDirectory`. `crystal.Data` is then a new object. |
+| Deletion | A deleted crystal that was created at run time can be used again after `Configure`, as registered crystals already could. |
+| Recovery | After a crash, the latest snapshots in the backup are also read, and incomplete ones are written again. The background task also lists the files in the backup of a storage. |
+| Recovery | If the journal rebuilds the data of a storage point, the start checks that each recorded file exists: about 0.1 ms for each recorded save, or one request to S3. |
+| Log | A damaged snapshot that would have been loaded is logged as an error with its path. A change of more than 16 KB is logged as a warning instead of an error, because it is no longer lost. |
+| Backups | Crystals without a file are not written to `DefaultBackupDirectory`. A new backup location receives unchanged crystals, too. |
+| Memory | New default data counts 256 bytes until its first save. The release order is an approximation of "least recently used". |
+| S3 | A read beyond the end of an object returns `CorruptedData` instead of `FileOperationError`, as for local files. |
+| `IJournal.Add` | Returns 0 for a record that is too large, instead of the current position. |
+| `IJournal.ReadJournalAsync` | Returns at most 16 MB for each call, or one longer file. |
+| `IFiler.FlushAsync` | Waits only for the operations that were queued before the call. `FlushAsync(true)` aborts the later ones. |
+| `SerializeHelper.TrySerializeAndWrite` | Writes a temporary file, which then replaces the target. It returns `false` while the target is open. |
+
+Removed or changed public API, from a comparison of the assemblies:
+
+| API | Replacement |
+| --- | --- |
+| `CrystalMemoryResult` | None. No method returned it. |
+| `CrystalExtensions.TryGetJournalWriter` | `IStructuralObject.TryGetJournalWriter(out root, out writer, includeCurrent)` |
+| `CrystalUnit(UnitContext)` | `CrystalUnit()`. The DI container creates the object. |
+| `FilerBase.Add(FilerWork)` returned a `Task` | It returns `void`. The task had always been completed. |
+| `StorageMap` as a service of the DI container | `crystal.Storage.StorageMap` |
+
+`S3Filer.GetQueuePath` (protected) was added.
+
+## Journal records and compatibility
+
+The formats of snapshots, storage files, storage metadata, and the supplement file have not changed. The journal can contain new records. All of them follow the locators of a crystal or a storage point:
+
+| Record | Meaning |
+| --- | --- |
+| The byte 255 and a signature of 4 bytes (a *mark*, see `JournalGap`) | A change is missing here: it was too large, or was lost by a crash after a snapshot had been saved. |
+| A mark with a position | The changes since this mark were discarded after a crash. New changes follow. |
+| A mark with position 0 | The snapshots were deleted, so that no earlier record is needed. |
+| The location of a storage file, followed by `true` | The file of moved data is being written. The record is added again without this value when it has been written. |
+| The location of an older storage file, or an empty location | The later files were lost, or all files were lost. |
+| `AddCustom` with the identifier of a storage point, below a storage point of the parent | The data that was stored in the parent has been moved to this storage point. |
+
+| Direction | Result |
+| --- | --- |
+| 0.56.0 to the new version | All files are read, also after a crash. 0.56.0 does not mark a change that is too large for the journal, so the later changes in its journal are applied without it. |
+| New version to 0.56.0, after a clean shutdown | All files are read. |
+| New version to 0.56.0, after a crash | 0.56.0 ignores the marks, logs "data recovery was unsuccessful", and applies the later changes. It does not understand the records of moved data. Shut down cleanly before you return to 0.56.0. |
+
+If the journal is in `DataDirectory` itself (an empty path) or in the root of an S3 bucket, shut down cleanly and delete the journal files before you update. Version 0.56.0 did not find these files at the start, so they can contain overlapping positions.
+
+## Tests
+
+The suite has 1,122 tests (464 in version 0.56.0). It takes about 40 seconds.
+
+| Test | Purpose |
+| --- | --- |
+| Regression tests | One or more for each correction. They restart the control on the same files after a simulated crash, a failed write, a locked file, or a lost file. |
+| `ModelRecoveryTest` | Executes random operations, failures, and crashes, and compares the restored data with a model that knows which states are allowed. |
+| `RandomRecoveryTest`, `LargeChangeTest` | Random changes with crashes, and changes that are too large for the journal. |
+| `ReleaseStressTest`, `MovedDataStressTest` | Commits during continuous releases, and data that is used, saved, and released while it is moved to a storage and some writes fail. |
+| `KilledProcessTest` | States that were found by terminating real processes, such as empty files, incomplete backups, and files that nothing refers to. |
+| `SnapshotRestoreTest`, `StorageFallbackTest`, `JournalCapacityRecoveryTest` | Which version and which records are used after the loss of snapshots, storage files, and journal files. |
+| `InterruptedSaveTest`, `InterruptedCleanupTest`, `JournalLimiterTest` | Canceled and failed saves and releases, and the conditions for the deletion of storage files and journal files. |
+| `DocumentedBehaviorTest` | Statements of the README and the XML comments that no other test covers. |
+| S3 tests | Use a server in the same process that emulates the requests in use. |
+
+- **Terminated processes**: `CrashTest` changes data with several threads in a process, and terminates it at random times, also during the recovery and `StoreAndRip` (see the [README](https://github.com/archi-Doc/CrystalData/blob/main/README.md#crash-test)). This was done more than 25,000 times on Windows and Linux. With the corrected library and 14 configurations, 3,819 terminations on Windows and 8,815 on Linux violated no guarantee. The largest loss of journaled changes was 0.95 s, or 1.45 s with changes of more than 16 KB. The median time of `PrepareAndLoad` in the next process was 100 to 150 ms.
+- **Random patterns**: `ModelRecoveryTest` found eight defects. More than 50,000 patterns were executed, the last 16,800 without a failure.
+- **Inserted defects**: about 465 of 529 small changes of the library were found by the tests. The others have no effect, are detected by a second check, or need a rare order of threads.
+- **Compatibility**: a console program was built with 0.56.0 and with the new version. In 540 comparisons in both directions, after clean shutdowns and terminated processes, the data was equal, except for the large changes described above.
+- All C# samples of the README and the XML comments were compiled, and the printed results of the README were checked. The web sample and the S3 sample were only compiled.
+
+The tests execute 97.3 % of the hand-written lines of the library (7,479 of 7,684; 94.1 % in version 0.56.0). The other lines are mostly the code of `RsCoder` for processors without AVX2, default members of interfaces, and guards against impossible states and rare orders of threads.
+
+To repeat the tests:
 
 ```shell
 dotnet build CrystalData.slnx -c Release
@@ -108,98 +220,60 @@ dotnet tool install dotnet-coverage --tool-path artifacts/tools
 artifacts/tools/dotnet-coverage collect "dotnet test CrystalData.slnx -c Release --no-build --no-restore" -f cobertura -o artifacts/coverage.cobertura.xml
 ```
 
-Set the environment variable `CRYSTALDATA_RANDOM_SEEDS` to the number of random patterns per case; the default is 3.
-
-## Verification limits
-
-- S3 operations were tested with an in-process server that emulates the requests in use, not with a live bucket, credentials, or network failures.
-- Crashes were simulated by restoring the files at the time of the crash. Power loss and partially written sectors were not tested.
-- Snapshot writes without histories still overwrite in place. Persistence is not an atomic transaction across crystals, journals, storage files, and backups.
-- A record larger than 16 KB is not journaled, so the change can be recovered only after the next save. `SimpleJournalConfiguration.JournalCapacityInMBs` was not enforced before version 0.54.0.
-- Custom journal records (`ITinyhandCustomJournal`) of the object referenced by a storage point are not replayed, since `JournalRecordType.AddCustom` identifies its storage files there. Members of the object can use them.
-- Tinyhand 0.151.0 changed the type identifiers of closed generic types. They are updated when the storage points are attached to a crystal, but data of such types that exists only in the journal of a crashed session with an earlier version cannot be restored.
-- Application mutations of root objects, referenced collection values, and singleton observers require application-level synchronization. Cross-process writers and controls sharing writable paths remain unsupported.
-
-## Previous review (2026-10-06)
-
-Reviewed on 2026-10-06 with .NET SDK 10.0.401 on Windows x64.
-
-### Scope
-
-The review covered crystal lifecycle and configuration, local/S3 filers, journal recovery, storage points and their metadata, serialization helpers, sample applications, XML documentation, and the README. Existing commented-out code was preserved.
-
-### Corrections
-
-| Area | Corrected behavior |
+| Environment variable | Effect |
 | --- | --- |
-| Crystal lifecycle | Concurrent initial loads share one deserialization. Saves wait for loading; failed lazy loads report an error. Reconfiguring a loaded crystal writes its unchanged data to the new destination. Volatile crystals do not write an initial snapshot. |
-| Recovery snapshots | A failed recovery write preserves the original snapshot, and cleanup errors are returned for retry. |
-| Shutdown metadata | Startup validates and awaits removal of the clean-shutdown marker and reports metadata preparation failures. |
-| Filer queues | Operations on the same canonical local path execute in submission order. Waiting behind another operation counts toward the timeout. Flush includes queued operations. |
-| Memory ownership | Completed jobs return to the pool. Timed-out reads and aborted writes release pooled buffers after completion. Cloned single filers retain their timeout. |
-| Journals | Reads include buffered records and respect the requested byte range. Recovery rejects truncated records and missing/non-progressing chunks. Interrupted-merge leftovers are reconciled only after checking the replacement's length and hash. |
-| Storage points | Read-only acquisition does not create missing data. Deleted points cannot be resurrected through acquisition. Unloaded parents reconnect children before deletion. In-place deserialization discards stale cached point references. Closed generic formatters are registered for structural journal replay without reflection. |
-| Storage accounting | Published maps are fully initialized; duplicate maps are not registered twice. Usage is derived from the backing storage. Pin/unpin transitions preserve accounting. Metadata rejects invalid entries and replay updates usage idempotently. |
-| Utilities | `MonoData` uses a stable synchronization lock across in-place restoration, validates collection invariants, and avoids allocating entries at zero capacity. Disposed memory streams reject reads. |
-| S3 | Reads fill a pooled buffer directly and validate the response length. Missing objects are distinguished from other failures. Bulk deletion checks per-object errors. |
-| Samples and docs | Advanced examples check initialization/save results and isolate helper metadata. README and XML comments describe actual lifecycle, ownership, scheduling, and recovery behavior. |
+| `CRYSTALDATA_RANDOM_SEEDS` | The number of random patterns for each case (default: 2 or 3) |
+| `CRYSTALDATA_RANDOM_OFFSET` | The number of the first pattern |
+| `CRYSTALDATA_RANDOM_SKIP` | The steps to skip. `python xUnitTest/reduce.py <seed>` finds them, to reduce a failure of `ModelRecoveryTest`. |
+| `CRYSTALDATA_STRESS_MILLISECONDS` | The duration of each case of `ReleaseStressTest` and `MovedDataStressTest` (default: 700 and 400) |
 
-### Allocation reductions
+## Remaining limits
 
-- Reuse completed filer jobs instead of abandoning their pool entries.
-- Read S3 responses directly into one rented buffer, removing the `MemoryStream` and `ToArray` copies.
-- Parse waypoint, storage ID, and journal book names into stack buffers.
-- Avoid temporary task/result arrays for paired storage operations, completed `ValueTask` conversions, journal read lists when data is already resident, and intermediate path substrings.
-- Bound save workers to available work and construct crystal snapshots without LINQ iterator/builder allocations.
-- Remove unused internal `HashHelper`, `MonoTemplate`, and crystal-plane enumeration code.
+**Data can be lost**
 
-These are verified code-path and ownership changes; no end-to-end throughput improvement is claimed without a representative workload benchmark.
+- With one version per storage point (the default), a damaged journal file can contain the only location of its new file. The storage point then has no data. Two versions avoid this.
+- A clean shutdown gives up the journaled changes of crystals that are created at run time and have not been loaded since a crash. In a storage that only they use, a storage point can lose its data.
+- The loss of the latest journal files is not detected, because it looks like a crash before they were written. If data has been moved from a crystal to a storage shortly before, the storage point then has no data. If the latest snapshot is missing, too, the older one is used without an error.
+- If the latest metadata of a storage is damaged, and journal files have been deleted because of their size since the previous metadata, the storage points that were saved in the meantime use an older file, or have no data. The files stay in the storage. A backup avoids this. To avoid it without a backup, the journal would have to be kept for the previous metadata, too, so it would become larger.
+- After `Configure` or `ConfigureFile`, the new file does not exist until the next save. If the process ends before, the data is only in the old file, and the journal does not restore the later changes.
+- After a failed `PrepareAndLoad(useQuery: true)`, an access to `crystal.Data` does not use the query. If there is no valid file, it creates and saves new data.
+- A change of a crystal that is in progress while `StoreAndRelease` removes the data can be lost.
+- A write that has been completed can still be in the cache of the operating system during a power failure.
 
-### Regression coverage
+**Data can be mixed or older**, usually only after several losses
 
-New tests cover concurrent load/save coordination, destination changes without data changes, volatile initialization, failed lazy loading, metadata retries, marker validation, failed recovery writes, queued timeouts, FIFO flush, path aliases, buffer ownership, pooled-job reuse, exact journal ranges, interrupted merges, storage deletion/replay/accounting, collection restore contention, and malformed serialized metadata.
+- Later changes can be applied to older data after several damaged files in two sessions, or if the supplement file is lost together with a snapshot or a journal file.
+- If the latest snapshot and an earlier journal file are lost after a clean shutdown, the older snapshot is used without the changes before the lost journal file. After a crash, these changes are applied.
+- If `NumberOfHistoryFiles` is changed to or from 0 and back before the next save, the older file can be loaded. The two kinds of files have no common order.
+- `crystal.StoreData()` writes nothing if the data has returned to the last saved state. After a crash within the next second, the change in between is restored.
+- There are no transactions across crystals, storage files, the journal, and backups.
 
-### Verification results
+**Operation**
 
-- Release solution build: **0 warnings, 0 errors**.
-- Full test suite: **114 passed, 0 failed, 0 skipped**, including **47 added cases**. The baseline had 67 passing cases.
-- Forty lifecycle, queue, storage-integrity, and utility tests passed in three additional runs to check scheduling-sensitive behavior.
-- Windows x64 NativeAOT publish succeeded. Running the resulting QuickStart executable twice verified `Id: 0 → 1` on the first run and `Id: 1 → 2` on the second.
+- A `RepeatableRead` collection that is a member of the data rejects new writers while a release waits for its current writer. ValueLink has no way to open it again.
+- If an object with more than 16 KB of data that has not been moved to the storage yet is added to a collection or assigned to a property, and the storage cannot be written, the journal is not saved until the data has been written.
+- If a storage does not respond, `StoreAndRip` waits up to `FilerTimeout` for each storage point. A cancellation token limits this.
+- While a backup location fails, storage points are not saved, and stay in memory. Their changes are in the journal.
+- After a crash, the errors "The journal file was read, but data recovery was unsuccessful" and "Journal files ... have been lost" are sometimes logged although nothing has been lost: if a snapshot already contains the deletion of an item in the journal, or if the first start of an application was interrupted.
+- A damaged journal file is read from the backup each time, but is not repaired. A damaged file in the backup of the journal is not deleted if the main file has been lost, too.
+- After a crash, storage points and files that nothing refers to can stay in the storage: if they were saved or deleted shortly before, and there is no journal; if they were added less than about a second after a change of more than 16 KB in the object that contains them; or if their data was moved from a crystal while it was being saved.
+- `StoreAndRelease` can throw an `IOException` if a crystal with a storage is being deleted at the same time.
+- A journaled change that is nested deeper than 256 levels is not restored, and neither are custom records (`ITinyhandCustomJournal`) of the object that a storage point refers to. Members of this object can use them.
+- `TestAllJournals` can report differences for unordered collections, because it compares bytes.
 
-Coverage was collected from the Release test executable with `dotnet-coverage`. Package rates include Tinyhand/ValueLink generated code. The hand-written line metric unions hits by source file and line number, excluding `obj` paths so closed generic instantiations are not counted repeatedly.
+**Not verified**
 
-| Metric | Before | After |
-| --- | ---: | ---: |
-| CrystalData package line coverage | 58.33% | 60.87% |
-| CrystalData package branch coverage | 50.48% | 52.63% |
-| Hand-written line coverage | 71.34% (3,445 / 4,829) | 74.16% (3,716 / 5,011) |
+- S3 with a live bucket, power failures, and partially written sectors.
+- macOS. The tests ran on Windows x64 and Linux x64 (Ubuntu in WSL).
+- Terminated processes with `NumberOfHistoryFiles = 0`, and with NativeAOT.
 
-Selected hand-written file coverage:
+## Earlier versions
 
-| File | Before | After |
-| --- | ---: | ---: |
-| `CrystalObject.cs` | 77.07% | 80.37% |
-| `FilerBase.cs` | 84.29% | 87.83% |
-| `SimpleJournal.cs` | 86.57% | 88.44% |
-| `StorageObject.cs` | 85.32% | 85.75% |
-| `SimpleStorageData.cs` | 75.51% | 79.17% |
-| `MonoData.cs` | 86.46% | 87.62% |
-| `S3Filer.cs` | 0.00% | 0.00% |
+The reports about these versions are in the history of this file.
 
-Coverage gaps remain in live S3 operations, interactive recovery choices, and less common failure paths. These measurements describe exercised code, not proof that all races or corruption scenarios are excluded.
-
-Local verification outputs are under ignored `artifacts/`: `review-build.log`, `review-final-test.log`, `review-baseline.cobertura.xml`, `review-final.cobertura.xml`, `review-contention-*.log`, and `review-nativeaot-*.log`.
-
-### Environment
-
-The Windows sandbox initially denied directory moves in its redirected temporary directory. Pointing `TEMP` and `TMP` at `artifacts/test-temp` allowed the same tests to run without changing their assertions. Building with `-m:1 -p:UseSharedCompilation=false` and `MSBuildEnableWorkloadResolver=false` avoided sandbox-specific MSBuild/workload service issues.
-
-NativeAOT publishing required running MSBuild outside the sandbox because its isolated task host was blocked. It then completed successfully using the cached dependencies.
-
-### Verification limits
-
-- S3 code was compiled against the configured SDK; live bucket/credential/network integration was not exercised.
-- Synthetic interrupted-merge and write-failure tests do not simulate every process crash, filesystem failure, or power-loss condition.
-- Snapshot writes without histories still overwrite in place. Persistence is not an atomic transaction across crystals, journals, storage files, and backups.
-- Journal replay is not transactional; malformed records can be logged after earlier records have changed memory. A successful startup does not certify complete replay.
-- Application mutations of root objects, referenced collection values, and singleton observers require application-level synchronization. Cross-process writers and controls sharing writable paths remain unsupported.
+| Version | Correction |
+| --- | --- |
+| 0.52.0 | Replay after a crash without repeated records, recovery of storage points and backups, unreadable files are not replaced. `CrystalFiler.Delete(Waypoint)`, `CrystalFiler.DeleteAfter(ulong)`, and `ReadOnlyMemoryStream` were removed. Data of closed generic types that exists only in the journal of a crash with an earlier version cannot be restored, because their identifiers have changed. |
+| 0.54.0 | The capacity of the journal is enforced. Changes in the journal are kept after a failed start. |
+| 0.55.0 | Unreadable journal files are reported and can be read later. Automatic saves do not wait for locked storage points. Storage files left by a crash are deleted. API without effect was removed: `CrystalSource`, `CrystalSourceAndResult`, `YesOrNoOrYesToAll`, `StoragePointState`, `AddStorageResult.DuplicatePath` and `NoStorageKey`, `StorageId.Extension` and `Empty`, `CrystalOptions.SaveInterval`, `StorageControl.SaveInterval`, `ICrystalDataQuery.NoSupplementFile` and `InconsistentJournal`, and the parameter of `StoragePoint.AddToSaveQueue`. |
+| 0.56.0 | The previous snapshot is kept until data that was moved to a storage has been saved. |

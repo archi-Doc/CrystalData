@@ -32,6 +32,7 @@ public class ConfigurationTest
             },
         };
         var data = await Start();
+        await scope.Control.Store(TestContext.Current.CancellationToken); // The first snapshot is written to the backup after the main file. The journal requires it.
         data.Value = 1;
         await Modify(data.PointA, 10);
         if (isCrashed)
@@ -111,6 +112,41 @@ public class ConfigurationTest
         await File.WriteAllTextAsync(path, "{invalid", TestContext.Current.CancellationToken);
         Assert.Equal(CrystalResult.DeserializationFailed, await control.LoadConfigurations(file));
         Assert.Equal(original, crystal.CrystalConfiguration);
+    }
+
+    [Fact]
+    public async Task ConfigurationsAreNotSavedInAnUnavailableDirectory()
+    {
+        await using var scope = new RecoveryScope { HasJournal = false, HasStorage = false, };
+        var control = await scope.Start(x => x.Add<RecoveryData>());
+        await File.WriteAllBytesAsync(Path.Combine(scope.RootDirectory, "file"), [], TestContext.Current.CancellationToken);
+        var file = new LocalFileConfiguration("file/crystals.tinyhand");
+        Assert.True((await control.SaveConfigurations(file)).IsFailure());
+        Assert.True((await control.LoadConfigurations(file)).IsFailure());
+        Assert.Equal(CrystalState.Prepared, control.GetCrystal<RecoveryData>().State); // Not configured
+    }
+
+    [Fact]
+    public async Task BackupOfTheStorageIsWrittenToTheGlobalDirectory()
+    {
+        await using var scope = new RecoveryScope { Options = new() { GlobalDirectory = new LocalDirectoryConfiguration("global"), }, };
+        var data = await Start();
+        data.PointA.Set(new() { First = 1, });
+        await scope.Stop();
+        var directory = Path.Combine(scope.RootDirectory, "global");
+        Assert.Equal(Directory.GetDirectories(directory).Select(Path.GetFileName).Order(), ["backup", "storage",]);
+        Directory.Delete(Path.Combine(directory, "storage"), true);
+        data = await Start();
+        Assert.Equal(1, (await data.PointA.TryGet())?.First);
+
+        async Task<RecoveryPoints> Start()
+        {
+            var control = await scope.Start(x => x.Context.AddCrystal<RecoveryPoints>(scope.GetConfiguration<RecoveryPoints>() with
+            {
+                StorageConfiguration = new SimpleStorageConfiguration(new GlobalDirectoryConfiguration("storage"), new GlobalDirectoryConfiguration("backup")),
+            }));
+            return control.GetCrystal<RecoveryPoints>().Data;
+        }
     }
 
     [Fact]
@@ -288,6 +324,33 @@ public class ConfigurationTest
         crystal.Data.First = 1;
         Assert.Equal(CrystalResult.Success, await crystal.StoreData(StoreMode.StoreOnly, TestContext.Current.CancellationToken));
         Assert.Equal(1, crystal.Data.First);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CrystalWithoutFileIsNotBackedUp(bool hasJournal)
+    {
+        await using var scope = new RecoveryScope
+        {
+            HasJournal = hasJournal,
+            HasStorage = false,
+            Options = new() { DefaultBackupDirectory = new LocalDirectoryConfiguration("backup"), },
+        };
+        var control = await scope.Start(Register);
+        var crystal = control.GetCrystal<RecoveryData>();
+        Assert.Null(crystal.CrystalConfiguration.BackupFileConfiguration);
+        crystal.Data.First = 1;
+        await control.Store(TestContext.Current.CancellationToken);
+        Assert.Empty(Directory.GetFiles(scope.RootDirectory, $"{nameof(RecoveryData)}.*", SearchOption.AllDirectories));
+        Assert.Equal(0, control.CreateCrystal<RecoveryData>(new CrystalConfiguration()).Data.First); // Another crystal of the same type has its own data.
+
+        await scope.Stop();
+        control = await scope.Start(Register);
+        Assert.Equal(0, control.GetCrystal<RecoveryData>().Data.First);
+
+        static void Register(RecoveryScope.Registration registration)
+            => registration.Context.AddCrystal<RecoveryData>(new CrystalConfiguration());
     }
 
     [Fact]

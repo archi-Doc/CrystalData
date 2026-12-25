@@ -1,6 +1,5 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using System;
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using Arc;
@@ -49,6 +48,7 @@ public partial class SimpleJournal : IJournal
     internal const int WaypointRecordLength = 4; // Size(3), JournalType(1)
     private const int MergeThresholdNumber = 100;
     private const int MaxReadAttempts = 10;
+    private const int PageSize = 4_096; // The minimum size of a memory page
     private static readonly TimeSpan StorageTimeout = TimeSpan.FromSeconds(10); // The maximum time that a save waits for storage files.
 
     /// <summary>
@@ -85,12 +85,12 @@ public partial class SimpleJournal : IJournal
 
     Type IPersistable.DataType => typeof(SimpleJournal);
 
-    int IJournal.MaxRecordLength => Math.Min(this.SimpleJournalConfiguration.MaxRecordLength, RecordBufferLength);
+    int IJournal.MaxRecordLength => this.maxRecordLength;
 
     internal ILogger logger { get; private set; }
 
     /// <summary>
-    /// Gets a value indicating whether a gap was found when the files were listed, so that the records before it have been lost.
+    /// Gets a value indicating whether some records have been lost: a gap was found when the files were listed, or the first files are missing although the journal is too small to be limited by its capacity.
     /// </summary>
     internal bool HasLostBooks { get; private set; }
 
@@ -99,12 +99,19 @@ public partial class SimpleJournal : IJournal
     /// </summary>
     internal bool HasNoBooks { get; private set; }
 
+    /// <summary>
+    /// Gets the position before which all records have been written to the main directory.
+    /// </summary>
+    internal ulong SavedPosition => Volatile.Read(ref this.savedPosition);
+
     private readonly SemaphoreLock storeLock = new();
+    private readonly SemaphoreLock backupLock = new(); // Held while backups are written. Acquire after storeLock when both are needed.
     private CrystalControl crystalControl;
     private bool prepared;
     private IFiler? rawFiler;
     private IFiler? backupFiler;
     private SimpleJournalTask? task;
+    private SimpleJournalTask? mainTask;
 
     // Record buffer: lockRecordBuffer
     private Lock lockRecordBuffer = new(); // Acquire before lockBooks when both are needed.
@@ -114,6 +121,8 @@ public partial class SimpleJournal : IJournal
 
     private int recordBufferRemaining => RecordBufferLength - this.recordBufferLength;
 
+    private int maxRecordLength => Math.Min(this.SimpleJournalConfiguration.MaxRecordLength, RecordBufferLength);
+
     private ulong capacity => (ulong)Math.Max(this.SimpleJournalConfiguration.JournalCapacityInMBs, 0) << 20;
 
     // Books: lockBooks
@@ -121,6 +130,8 @@ public partial class SimpleJournal : IJournal
     private Book.GoshujinClass books = new();
     private int memoryUsage;
     private ulong incompleteSize;
+    private ulong savedPosition = 1;
+    private volatile bool isUnavailable; // Whether the main directory did not respond, or could not be written, so that snapshots are saved without waiting for it.
 
     #endregion
 
@@ -163,7 +174,7 @@ public partial class SimpleJournal : IJournal
         }
 
         this.books = mainList.Books;
-        this.recordBufferPosition = mainList.Position;
+        this.recordBufferPosition = this.savedPosition = mainList.Position;
         this.HasNoBooks = this.books.Count == 0;
 
         // Listed books are linked to IncompleteChain without IncompleteLinkAdded(), while deleting them calls IncompleteLinkRemoved().
@@ -177,8 +188,13 @@ public partial class SimpleJournal : IJournal
 
         if (this.task is null)
         {
-            this.task = new(this.crystalControl.Root, this);
+            this.task = new(this.crystalControl.Root, this, false);
             this.task.SendSignal(ExecutionSignal.Start);
+            if (this.backupFiler is not null)
+            {// The main files must be written every second, even if a write to the backup takes a long time (e.g. a share that is offline).
+                this.mainTask = new(this.crystalControl.Root, this, true);
+                this.mainTask.SendSignal(ExecutionSignal.Start);
+            }
         }
 
         this.logger.GetWriter()?.Write($"Prepared: {this.books.PositionChain.First?.Position} - {this.books.PositionChain.Last?.NextPosition} ({this.books.PositionChain.Count})");
@@ -189,32 +205,24 @@ public partial class SimpleJournal : IJournal
 
     void IJournal.GetWriter(JournalType recordType, out TinyhandWriter writer)
     {
-        writer = TinyhandWriter.CreateFromBytePool();
+        writer = TinyhandWriter.CreateFromThreadStaticBuffer(); // If a record is written while the writer of another one is open on this thread, pooled memory is used.
         writer.Advance(3); // Size(0-16MB): byte[3]
         writer.WriteUnsafe(Unsafe.As<JournalType, byte>(ref recordType)); // JournalRecordType: byte
     }
 
     ulong IJournal.Add(ref TinyhandWriter writer)
     {
-        var rentMemory = writer.FlushAndGetRentMemory();
-        writer.Dispose();
         try
         {
-            var memory = rentMemory.Memory;
-            if (memory.Length < 4 || memory.Length > Math.Min(this.SimpleJournalConfiguration.MaxRecordLength, RecordBufferLength))
+            writer.FlushAndGetReadOnlySpan(out var span, out _);
+            if (span.Length < 4 || span.Length > this.maxRecordLength)
             {
                 // throw new InvalidOperationException($"The maximum length per record is {this.SimpleJournalConfiguration.MaxRecordLength} bytes.");
-                this.logger.GetWriter(LogLevel.Error)?.Write($"A record must contain its 4-byte header and fit within {Math.Min(this.SimpleJournalConfiguration.MaxRecordLength, RecordBufferLength)} bytes.");
-                return ((IJournal)this).GetCurrentPosition();
+                this.logger.GetWriter(LogLevel.Warning)?.Write(CrystalDataHashed.Journal.TooLarge, span.Length.ToString(), this.maxRecordLength.ToString());
+                return 0;
             }
 
-            // Size (0-16MB)
-            var span = memory.Span;
-            var length = memory.Length - 4;
-            span[2] = (byte)length;
-            span[1] = (byte)(length >> 8);
-            span[0] = (byte)(length >> 16);
-
+            var length = span.Length - 4;
             using (this.lockRecordBuffer.EnterScope())
             {
                 if (this.recordBufferRemaining < span.Length)
@@ -222,14 +230,20 @@ public partial class SimpleJournal : IJournal
                     this.FlushRecordBufferInternal();
                 }
 
-                span.CopyTo(this.recordBuffer.AsSpan(this.recordBufferLength));
+                var destination = this.recordBuffer.AsSpan(this.recordBufferLength, span.Length);
+                span.CopyTo(destination);
+
+                // Size (0-16MB)
+                destination[2] = (byte)length;
+                destination[1] = (byte)(length >> 8);
+                destination[0] = (byte)(length >> 16);
                 this.recordBufferLength += span.Length;
                 return this.recordBufferPosition + (ulong)this.recordBufferLength;
             }
         }
         finally
         {
-            rentMemory.Return();
+            writer.Dispose();
         }
     }
 
@@ -255,17 +269,24 @@ public partial class SimpleJournal : IJournal
     }
 
     Task<CrystalResult> IPersistable.StoreData(StoreMode storeMode, CancellationToken cancellationToken)
-        => this.StoreJournalAsync(true, storeMode, cancellationToken);
+        => this.StoreJournalAsync(true, cancellationToken);
 
     async Task IJournal.Terminate()
     {
+        this.mainTask?.RequestTermination();
         if (this.task is { } task)
         {// Wait for the task to complete; the journal is written upon termination.
             task.RequestTermination();
             await task.WaitForTerminationAsync().ConfigureAwait(false);
         }
 
+        if (this.mainTask is { } mainTask)
+        {
+            await mainTask.WaitForTerminationAsync().ConfigureAwait(false);
+        }
+
         using var storeScope = await this.storeLock.EnterScopeAsync().ConfigureAwait(false); // The memory of books is returned, so wait for StoreJournalAsync().
+        using var backupScope = await this.backupLock.EnterScopeAsync().ConfigureAwait(false);
         using (this.lockBooks.EnterScope())
         {
             var array = this.books.ToArray();
@@ -304,6 +325,7 @@ public partial class SimpleJournal : IJournal
     void IJournal.ResetJournal(ulong position)
     {
         using var storeScope = this.storeLock.EnterScope();
+        using var backupScope = this.backupLock.EnterScope();
         using var bufferScope = this.lockRecordBuffer.EnterScope();
         using (this.lockBooks.EnterScope())
         {
@@ -315,7 +337,7 @@ public partial class SimpleJournal : IJournal
 
             this.books.ClearChains();
 
-            this.recordBufferPosition = position;
+            this.recordBufferPosition = this.savedPosition = position;
             this.recordBufferLength = 0;
         }
     }
@@ -364,13 +386,13 @@ public partial class SimpleJournal : IJournal
 
             var requestedLength = (ulong)Math.Max(this.SimpleJournalConfiguration.CompleteBookLength, 0);
             var lastPosition = position > ulong.MaxValue - requestedLength ? ulong.MaxValue : position + requestedLength;
-            var endBook = this.books.PositionChain.GetUpperBound(lastPosition);
-            if (endBook == null)
-            {
-                return new(CrystalResult.NotFound, position, default);
+            var endBook = this.books.PositionChain.GetUpperBound(lastPosition)!; // The start book or a later one
+            nextPosition = endBook.NextPosition;
+            if (nextPosition - position > requestedLength && endBook != startBook && endBook.PositionLink.Previous is { } previous)
+            {// The memory of a longer range is not pooled.
+                nextPosition = previous.NextPosition;
             }
 
-            nextPosition = endBook.NextPosition;
             if (limit != 0)
             {
                 nextPosition = BaseHelper.CircularMin(nextPosition, limit);
@@ -404,69 +426,99 @@ public partial class SimpleJournal : IJournal
         return new(result, position, memoryOwner);
     }
 
-    internal async Task<CrystalResult> StoreJournalAsync(bool mergeBooks, StoreMode storeMode, CancellationToken cancellationToken)
+    /// <summary>
+    /// Writes the records to the main directory and the backup. A failure of one directory does not prevent the records from being written to the other one.
+    /// </summary>
+    /// <param name="mergeBooks">Whether to merge the files if there are many.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns><see cref="CrystalResult.Success"/> if both copies are complete.</returns>
+    internal async Task<CrystalResult> StoreJournalAsync(bool mergeBooks, CancellationToken cancellationToken)
     {
+        var (result, position) = await this.StoreMainAsync(StorageTimeout, cancellationToken).ConfigureAwait(false);
+        if (this.backupFiler is not null)
+        {
+            using var backupScope = await this.backupLock.EnterScopeAsync().ConfigureAwait(false);
+            var backupResult = await this.StoreBooks(true, position, cancellationToken).ConfigureAwait(false);
+            result = result.IsFailure() ? result : backupResult;
+        }
+
+        if (result.IsFailure())
+        {
+            return result;
+        }
+
         using var storeScope = await this.storeLock.EnterScopeAsync().ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-        ulong position;
-        using (this.lockRecordBuffer.EnterScope())
-        {
-            this.FlushRecordBufferInternal();
-            position = this.recordBufferPosition;
-        }
-
-        List<Book>? pending = null;
-        using (this.lockBooks.EnterScope())
-        {
-            foreach (var book in this.books.PositionChain)
-            {
-                if (!book.IsSaved)
-                {
-                    (pending ??= new()).Add(book);
-                }
-            }
-        }
-
-        if (pending is not null)
-        {
-            await this.crystalControl.StorageControl.WaitForMovedData(StorageTimeout).ConfigureAwait(false); // The records can refer to files that are being written.
-            foreach (var book in pending)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!await book.SaveAsync().ConfigureAwait(false))
-                {
-                    return CrystalResult.FileOperationError;
-                }
-            }
-        }
-
         this.crystalControl.DeleteObsoleteFiles(position);
 
-        using (this.lockBooks.EnterScope())
-        {
-            this.LimitMemoryUsageInternal();
-            if (!mergeBooks)
-            {
-                return CrystalResult.Success;
-            }
-
-            if (this.books.IncompleteChain.Count >= MergeThresholdNumber ||
-            this.incompleteSize >= (ulong)this.SimpleJournalConfiguration.CompleteBookLength)
-            {
-                mergeBooks = true;
-            }
-            else
-            {
-                mergeBooks = false;
-            }
-        }
-
+        this.LimitMemoryUsage();
         if (mergeBooks)
         { // Merge books
             await this.Merge(false).ConfigureAwait(false);
         }
 
         return CrystalResult.Success;
+    }
+
+    /// <summary>
+    /// Writes the records to the main directory.
+    /// </summary>
+    /// <param name="storageTimeout">The maximum time to wait for storage files that must be written before the journal.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>The result, and the position before which the records can be saved, and have been written after a success.</returns>
+    internal async Task<(CrystalResult Result, ulong Position)> StoreMainAsync(TimeSpan storageTimeout, CancellationToken cancellationToken)
+    {
+        using var storeScope = await this.storeLock.EnterScopeAsync().ConfigureAwait(false);
+        ulong position;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!await this.crystalControl.StorageControl.WaitForMovedData(storageTimeout).ConfigureAwait(false))
+            {// Some records replace data that can only be restored from the previous snapshot.
+                return (CrystalResult.FileOperationError, 0);
+            }
+
+            using (this.lockRecordBuffer.EnterScope())
+            {
+                if (!this.crystalControl.StorageControl.IsJournalHeld)
+                {// Otherwise, such a record has been added in the meantime.
+                    this.FlushRecordBufferInternal();
+                    position = this.recordBufferPosition;
+                    break;
+                }
+            }
+        }
+
+        var result = await this.StoreBooks(false, position, cancellationToken).ConfigureAwait(false);
+        this.isUnavailable = result.IsFailure();
+        if (result.IsSuccess())
+        {
+            Volatile.Write(ref this.savedPosition, position);
+        }
+
+        return (result, position);
+    }
+
+    /// <summary>
+    /// Writes the records to the main directory before a snapshot is saved. The snapshot is more important, so the method waits up to <see cref="CrystalOptions.FilerTimeout"/>, and after a failure, it has no effect until the journal has been saved again.
+    /// </summary>
+    /// <param name="cancellationToken">A token to cancel the wait. The journal is still written.</param>
+    /// <returns>A task that represents the operation.</returns>
+    /// <exception cref="OperationCanceledException">The operation was canceled.</exception>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask StoreBeforeSnapshot(CancellationToken cancellationToken)
+    {
+        if (this.isUnavailable)
+        {
+            return;
+        }
+
+        var task = this.StoreMainAsync(TimeSpan.Zero, default);
+        await ((Task)task).WaitAsync(this.crystalControl.Options.FilerTimeout, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!task.IsCompleted)
+        {
+            this.isUnavailable = true;
+        }
     }
 
     /// <summary>
@@ -497,7 +549,7 @@ public partial class SimpleJournal : IJournal
             }
 
             var capacity = this.capacity;
-            var size = last.NextPosition - first.Position; // The books are contiguous.
+            var size = last.NextPosition - first.Position; // Includes the gaps left by lost files.
             var end = 0ul;
             for (var book = first; last.NextPosition - book.Position > capacity && IsDeletable(book); book = book.PositionLink.Next!)
             {
@@ -528,15 +580,34 @@ public partial class SimpleJournal : IJournal
     }
 
     /// <summary>
-    /// Gets the position of the book that follows the one with a journal position.
+    /// Gets the position of a record from which the journal can be read up to a position that may be in the middle of a record.
     /// </summary>
     /// <param name="position">The journal position.</param>
-    /// <returns>The position after the last record in the book, or 0 if there is no such book.</returns>
+    /// <returns>The position of the first record in the book that contains the position, or the specified position if there is no such book.</returns>
+    internal ulong GetRecordPosition(ulong position)
+    {
+        using (this.lockBooks.EnterScope())
+        {
+            return this.books.PositionChain.GetUpperBound(position) is { } book && book.NextPosition > position ? book.Position : position;
+        }
+    }
+
+    /// <summary>
+    /// Gets the position at which the journal continues if the records at a position have been lost.
+    /// </summary>
+    /// <param name="position">The journal position.</param>
+    /// <returns>The position after the book that contains the position, the position of the next book if the position is in a gap, or 0 if there are no later records.</returns>
     internal ulong GetNextBookPosition(ulong position)
     {
         using (this.lockBooks.EnterScope())
         {
-            return this.books.PositionChain.GetUpperBound(position) is { } book && book.NextPosition > position ? book.NextPosition : 0;
+            var book = this.books.PositionChain.GetUpperBound(position);
+            if (book is not null && book.NextPosition > position)
+            {
+                return book.NextPosition;
+            }
+
+            return (book is null ? this.books.PositionChain.First : book.PositionLink.Next)?.Position ?? 0;
         }
     }
 
@@ -599,7 +670,7 @@ public partial class SimpleJournal : IJournal
             if (!forceMerge &&
                 this.books.IncompleteChain.Count < MergeThresholdNumber &&
                 this.incompleteSize < (ulong)this.SimpleJournalConfiguration.CompleteBookLength)
-            {// Same condition as StoreJournalAsync().
+            {
                 return;
             }
 
@@ -619,19 +690,20 @@ public partial class SimpleJournal : IJournal
             }
 
             // Merge contiguous incomplete books from the oldest one, so that the range ends on a book boundary.
-            // If a book cannot be merged with the next one (too large), the run from the next book is tried.
+            // If a book cannot be merged with the next one (too large, damaged, or followed by a gap), the run from the next book is tried.
+            // This also applies if a book is larger than the rest of its run: otherwise, the same records would be written again by each merge.
             start = 0;
             for (var candidate = first; candidate is not null && mergeCount < 2; candidate = candidate.PositionLink.Next)
             {
-                if (!candidate.IsIncomplete || !candidate.IsSaved)
-                {// Unsaved records can refer to storage files that are being written, see StoreJournalAsync().
+                if (!candidate.IsMergeable)
+                {// Damaged, or not saved yet: unsaved records can refer to storage files that are being written, see StoreMainAsync().
                     continue;
                 }
 
                 start = candidate.Position;
                 mergeCount = 0;
                 lastLength = 0;
-                for (var book = candidate; book is not null && book.IsIncomplete && book.IsSaved; book = book.PositionLink.Next)
+                for (var book = candidate; book is not null && book.IsMergeable; book = book.PositionLink.Next)
                 {
                     if (book.Position != start + (ulong)lastLength ||
                         (long)lastLength + book.Length > this.SimpleJournalConfiguration.CompleteBookLength)
@@ -641,6 +713,13 @@ public partial class SimpleJournal : IJournal
 
                     mergeCount++;
                     lastLength += book.Length;
+                }
+
+                if (!forceMerge &&
+                    lastLength < this.SimpleJournalConfiguration.CompleteBookLength / 2 &&
+                    candidate.Length > lastLength - candidate.Length)
+                {
+                    mergeCount = 0;
                 }
             }
 
@@ -666,11 +745,11 @@ public partial class SimpleJournal : IJournal
     }
 
     /// <summary>
-    /// Determines whether the journal can continue without a book: the next book has been saved.<br/>
+    /// Determines whether the journal can continue without a book: it is not being written, and the next book has been saved.<br/>
     /// The last book is always kept, since the current position is determined by it at the next start.
     /// </summary>
     private static bool IsDeletable(Book book)
-        => book.PositionLink.Next is { IsSaved: true };
+        => book.IsSaved && book.PositionLink.Next is { IsSaved: true };
 
     /// <summary>
     /// Determines whether the other books contain all records of a book.
@@ -680,7 +759,11 @@ public partial class SimpleJournal : IJournal
         var position = target.Position;
         foreach (var x in books)
         {// Ordered by position
-            if (x.Position > position)
+            if (x == target)
+            {
+                continue;
+            }
+            else if (x.Position > position)
             {
                 break;
             }
@@ -699,8 +782,8 @@ public partial class SimpleJournal : IJournal
         {
             if (this.books.InMemoryChain.First is { } b)
             {
-                if (!b.IsSaved)
-                {
+                if (b.Path is null)
+                {// The records cannot be read again.
                     break;
                 }
 
@@ -711,6 +794,58 @@ public partial class SimpleJournal : IJournal
                 break;
             }
         }
+    }
+
+    /// <summary>
+    /// Writes the books that do not exist in the main directory or in the backup, from the oldest one. It stops at the first book that cannot be written, so that the files stay contiguous.
+    /// </summary>
+    /// <param name="isBackup">Whether to write the backup.</param>
+    /// <param name="position">The position before which the records can be saved. The following ones can refer to data that has not been written yet.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    private async Task<CrystalResult> StoreBooks(bool isBackup, ulong position, CancellationToken cancellationToken)
+    {// using (this.storeLock.EnterScope()), or (this.backupLock.EnterScope()) for the backup
+        List<Book>? pending = null;
+        using (this.lockBooks.EnterScope())
+        {
+            foreach (var book in this.books.PositionChain)
+            {
+                if (book.NextPosition > position)
+                {
+                    break;
+                }
+
+                if (isBackup ? !book.HasBackup : book.Path is null)
+                {
+                    (pending ??= new()).Add(book);
+                }
+            }
+        }
+
+        if (pending is null)
+        {
+            return CrystalResult.Success;
+        }
+
+        var result = CrystalResult.Success;
+        foreach (var book in pending)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var succeeded = await (isBackup ? book.SaveBackupAsync() : book.SaveAsync()).ConfigureAwait(false);
+            var isLoaded = book.IsInMemory;
+            this.LimitMemoryUsage(); // The records may have been read from the main file, or the backup may fail for a long time.
+            if (!succeeded)
+            {
+                result = CrystalResult.FileOperationError;
+                if (isLoaded)
+                {
+                    break;
+                }
+
+                // The main file cannot be read. The following records may exist only in memory, so they must be written to the backup.
+            }
+        }
+
+        return result;
     }
 
     private void FlushRecordBufferInternal()
@@ -737,7 +872,7 @@ public partial class SimpleJournal : IJournal
 
         foreach (var x in listResult.List)
         {
-            _ = Book.TryAdd(this, books, x);
+            _ = Book.TryAdd(this, rawFiler, books, x);
         }
 
         var restoreResult = await this.RestoreBooks(rawFiler, directoryConfiguration, books).ConfigureAwait(false);
@@ -750,6 +885,12 @@ public partial class SimpleJournal : IJournal
         if (overlappingResult.IsFailure())
         {
             return (overlappingResult, books, 1);
+        }
+
+        var unfinishedResult = await this.RemoveUnfinishedBook(rawFiler, books).ConfigureAwait(false);
+        if (unfinishedResult.IsFailure())
+        {
+            return (unfinishedResult, books, 1);
         }
 
         foreach (var x in books)
@@ -765,7 +906,7 @@ public partial class SimpleJournal : IJournal
     }
 
     /// <summary>
-    /// Copies the books that have been lost in the main directory from the backup directory.
+    /// Copies the books that have been lost in the main directory from the backup directory, and finds the books that have no backup.
     /// </summary>
     private async Task<CrystalResult> RestoreBooks(IFiler filer, DirectoryConfiguration directoryConfiguration, Book.GoshujinClass books)
     {
@@ -783,12 +924,17 @@ public partial class SimpleJournal : IJournal
         Book.GoshujinClass backupBooks = new();
         foreach (var x in listResult.List)
         {
-            _ = Book.TryAdd(this, backupBooks, x);
+            _ = Book.TryAdd(this, this.backupFiler, backupBooks, x);
         }
 
         foreach (var x in backupBooks.OrderBy(x => x.Position).ThenByDescending(x => x.Length))
         {
-            if (IsCovered(books, x))
+            if (FindFile(books, x) is { } main)
+            {
+                main.SetBackedUp();
+                continue;
+            }
+            else if (IsCovered(books, x))
             {
                 continue;
             }
@@ -819,7 +965,7 @@ public partial class SimpleJournal : IJournal
                     incomplete.Goshujin = null;
                 }
 
-                _ = Book.TryAdd(this, books, new(path, x.Length));
+                Book.TryAdd(this, filer, books, new(path, x.Length))?.SetBackedUp();
                 this.logger.GetWriter(LogLevel.Warning)?.Write($"Restored from the backup: {x}");
             }
             finally
@@ -828,7 +974,28 @@ public partial class SimpleJournal : IJournal
             }
         }
 
+        foreach (var x in books)
+        {// The process may have ended before a backup was written, or the backup is new. The other books are copied by the next save.
+            if (this.IsObsolete(x))
+            {
+                x.SetBackedUp();
+            }
+        }
+
         return CrystalResult.Success;
+
+        static Book? FindFile(Book.GoshujinClass books, Book target)
+        {
+            for (var x = books.PositionChain.FindFirst(target.Position); x is not null && x.Position == target.Position; x = x.PositionLink.Next)
+            {
+                if (x.IsSameFile(target))
+                {
+                    return x;
+                }
+            }
+
+            return default;
+        }
     }
 
     private async Task<(CrystalResult Result, ulong Position)> ReadRange(ulong start, ulong end, Memory<byte> data)
@@ -859,36 +1026,37 @@ public partial class SimpleJournal : IJournal
         {
             using (this.lockBooks.EnterScope())
             {
+                // Check
+                loadList?.Clear();
                 var startBook = this.books.PositionChain.GetUpperBound(start);
-                var endBook = this.books.PositionChain.GetUpperBound(end - 1);
-                if (startBook is null || endBook is null || endBook.NextPosition < end)
+                var endBook = startBook;
+                var position = start;
+                while (true)
                 {
-                    return (CrystalResult.NotFound, start);
+                    if (endBook is null || endBook.Position > position || endBook.NextPosition <= position)
+                    {// The file has been lost.
+                        return (CrystalResult.NotFound, position);
+                    }
+
+                    if (!endBook.IsInMemory && endBook.Path is not null)
+                    {// Load
+                        (loadList ??= new()).Add(endBook);
+                    }
+
+                    position = endBook.NextPosition;
+                    if (position >= end)
+                    {
+                        break;
+                    }
+
+                    endBook = endBook.PositionLink.Next;
                 }
 
                 // range.Lower.Position <= start, range.Upper.Position < end
 
-                // Check
-                loadList?.Clear();
-                for (var book = startBook; book != null; book = book.PositionLink.Next)
-                {
-                    if (!book.IsInMemory)
-                    {// Load
-                        if (book.Path is not null)
-                        {
-                            (loadList ??= new()).Add(book);
-                        }
-                    }
-
-                    if (book == endBook)
-                    {
-                        break;
-                    }
-                }
-
                 if (loadList is not { Count: > 0 })
                 {// Read
-                    return ReadBuffer(startBook, endBook);
+                    return ReadBuffer(startBook!, endBook);
                 }
             }
 
@@ -948,6 +1116,14 @@ public partial class SimpleJournal : IJournal
             }
         }
 
+        if (result.IsFailure() && !result.IsUnreadable())
+        {
+            using (this.lockBooks.EnterScope())
+            {
+                book.SetDamagedInternal();
+            }
+        }
+
         return result;
 
         async Task<CrystalResult> Load(IFiler filer, string path)
@@ -976,6 +1152,42 @@ public partial class SimpleJournal : IJournal
         }
     }
 
+    /// <summary>
+    /// Deletes the last book if the previous process was terminated while the file was being written: Linux then leaves complete pages of the data.<br/>
+    /// Its records were never reported as saved, so they are lost like the ones that existed only in memory. Otherwise, the file would be regarded as damaged, and records as missing.
+    /// </summary>
+    private async Task<CrystalResult> RemoveUnfinishedBook(IFiler filer, Book.GoshujinClass books)
+    {
+        if (!this.crystalControl.RequiresReplay || books.PositionChain.Last is not { Path: { } path, } last || last.Length % PageSize != 0)
+        {
+            return CrystalResult.Success;
+        }
+        else if (this.backupFiler is not null && last.HasBackup)
+        {// The backup has the same length, so the main file was written completely. If it is damaged or cannot be read, the backup is used.
+            return CrystalResult.Success;
+        }
+
+        var result = await filer.ReadAsync(path, 0, -1).ConfigureAwait(false);
+        try
+        {
+            if (this.IsRequired(last, result.Result))
+            {
+                return result.Result;
+            }
+            else if (result.IsSuccess && !last.IsValidData(result.Data.Span))
+            {
+                this.logger.GetWriter(LogLevel.Warning)?.Write($"Not written completely: {last}");
+                last.DeleteInternal();
+            }
+
+            return CrystalResult.Success;
+        }
+        finally
+        {
+            result.Return();
+        }
+    }
+
     private async Task<CrystalResult> RemoveOverlappingBooks(IFiler filer, Book.GoshujinClass books)
     {
         // A crash during merge cleanup can leave a merged book alongside the originals it covers.
@@ -1000,6 +1212,12 @@ public partial class SimpleJournal : IJournal
 
             if (!hasCoveredBook)
             {
+                continue;
+            }
+
+            if (!candidate.HasBackup && IsCovered(books, candidate))
+            {// The process ended before the backup of the merged book was written, so the backup contains only the originals. They are merged again later.
+                candidate.DeleteInternal();
                 continue;
             }
 
@@ -1046,51 +1264,51 @@ public partial class SimpleJournal : IJournal
     /// <param name="book">The book.</param>
     /// <param name="result">The result of reading its file.</param>
     private bool IsRequired(Book book, CrystalResult result)
-        => result.IsUnreadable() && this.crystalControl.RequiresReplay &&
-        book.NextPosition.CircularCompareTo(this.crystalControl.CrystalSupplement.ObsoleteJournalPosition) > 0;
+        => result.IsUnreadable() && !this.IsObsolete(book);
 
+    /// <summary>
+    /// Determines whether all changes in a book are included in the latest snapshots and storage files.
+    /// </summary>
+    private bool IsObsolete(Book book)
+        => !this.crystalControl.RequiresReplay ||
+        book.NextPosition.CircularCompareTo(this.crystalControl.CrystalSupplement.ObsoleteJournalPosition) <= 0;
+
+    /// <summary>
+    /// Finds the records that have been lost. The books before a gap are kept while they are necessary, since their changes can still be applied.
+    /// </summary>
+    /// <returns>The position at which the journal continues.</returns>
     private ulong CheckBooksInternal(Book.GoshujinClass books)
     {
-        ulong position = 1; // Initial position
-        ulong previousPosition = 0;
-        Book? previous = null;
-        Book? toDelete = null;
-
-        foreach (var book in books)
+        if (books.PositionChain.Last is not { } next)
         {
-            if (previous != null && book.Position != previousPosition)
-            {
-                toDelete = previous;
+            return 1; // Initial position
+        }
+
+        var position = next.NextPosition;
+        var hasGap = false;
+        while (next.PositionLink.Previous is { } book)
+        {
+            hasGap |= book.NextPosition != next.Position;
+            if (hasGap && (book.NextPosition > next.Position || this.IsObsolete(book)))
+            {// It does not belong to the following books, or its deletion was interrupted.
+                book.DeleteInternal();
+                continue;
             }
 
-            previousPosition = book.NextPosition;
-            previous = book;
-        }
-
-        if (books.PositionChain.Last is { } last)
-        {// The books after the last discontinuity are contiguous and kept, so the journal continues from the last book.
-            position = last.NextPosition;
-        }
-
-        if (toDelete == null)
-        {// Ok
-            return position;
-        }
-
-        this.HasLostBooks = true;
-        while (true)
-        {// Delete books that have lost journal consistency.
-            var first = books.PositionChain.First;
-            if (first == null)
+            if (book.NextPosition != next.Position)
             {
-                return position;
+                this.HasLostBooks = true;
+                this.logger.GetWriter(LogLevel.Warning)?.Write($"Lost: {book.NextPosition} - {next.Position}");
             }
 
-            first.DeleteInternal();
-            if (first == toDelete)
-            {
-                return position;
-            }
+            next = book;
         }
+
+        // The minimum of the capacity is used, since the setting may have been increased.
+        var minimumCapacity = Math.Min(this.capacity, (ulong)SimpleJournalConfiguration.DefaultJournalCapacityInMBs << 20);
+        this.HasLostBooks |= next.Position > Waypoint.ValidJournalPosition &&
+            position - next.Position + (ulong)Math.Max(this.SimpleJournalConfiguration.CompleteBookLength, RecordBufferLength) < minimumCapacity;
+
+        return position;
     }
 }

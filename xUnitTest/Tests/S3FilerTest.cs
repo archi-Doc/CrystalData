@@ -41,12 +41,14 @@ public sealed class S3FilerTest : IClassFixture<S3TestServer>, IAsyncDisposable
         await AssertRead(CrystalResult.Success, data, 0, -1);
         await AssertRead(CrystalResult.Success, [3, 4], 2, 2);
         await AssertRead(CrystalResult.Success, [], 2, 0);
-        await AssertRead(CrystalResult.FileOperationError, [], 3, 5); // Shorter than requested
-        await AssertRead(CrystalResult.FileOperationError, [], 5, 1); // Outside the object
+        await AssertRead(CrystalResult.CorruptedData, [], 3, 5); // Shorter than requested
+        await AssertRead(CrystalResult.CorruptedData, [], 5, 1); // Outside the object
 
         // Objects cannot be modified partially.
         Assert.Equal(CrystalResult.NoPartialWriteSupport, await filer.WriteAsync("dir/a b+c", 1, BytePool.RentedReadOnlyMemory.CreateFrom(data)));
         Assert.Equal(CrystalResult.NoPartialWriteSupport, await filer.WriteAsync("dir/a b+c", 0, BytePool.RentedReadOnlyMemory.CreateFrom(data), false));
+        Assert.Equal(CrystalResult.NoPartialWriteSupport, filer.WriteAndForget("dir/a b+c", 1, BytePool.RentedReadOnlyMemory.CreateFrom(data)));
+        Assert.Equal(CrystalResult.NoPartialWriteSupport, filer.WriteAndForget("dir/a b+c", 0, BytePool.RentedReadOnlyMemory.CreateFrom(data), false));
 
         Assert.Equal(CrystalResult.Success, await filer.WriteAsync("dir/empty", 0, default));
         Assert.Equal(0, this.server.Get(Bucket, "dir/empty")?.Length);
@@ -54,6 +56,8 @@ public sealed class S3FilerTest : IClassFixture<S3TestServer>, IAsyncDisposable
         Assert.Equal(CrystalResult.Success, await filer.DeleteAsync("dir/a b+c")); // Already deleted
         Assert.Equal(["dir/empty"], this.server.GetKeys(Bucket));
         await AssertRead(CrystalResult.NotFound, [], 0, -1);
+        await AssertRead(CrystalResult.NotFound, [], 0, 1);
+        await AssertRead(CrystalResult.Success, [], 0, 0); // No request is sent.
 
         async Task AssertRead(CrystalResult expected, byte[] expectedData, long offset, int length)
         {
@@ -136,6 +140,74 @@ public sealed class S3FilerTest : IClassFixture<S3TestServer>, IAsyncDisposable
     }
 
     [Fact]
+    public async Task UnexpectedResponsesAreFailures()
+    {
+        var filer = await this.CreateFiler("dir/");
+        this.server.Put(Bucket, "dir/a", [1, 2, 3]);
+        this.server.Intercept = _ => new(202);
+        Assert.Equal(CrystalResult.FileOperationError, await filer.WriteAsync("dir/a", 0, BytePool.RentedReadOnlyMemory.CreateFrom([4])));
+        Assert.Equal(2, this.server.Requests.Length);
+        Assert.Equal(CrystalResult.FileOperationError, (await filer.ReadAsync("dir/a", 0, -1)).Result);
+        Assert.Equal(CrystalResult.FileOperationError, await filer.DeleteDirectoryAsync("dir", true));
+        Assert.Null((await this.control!.ResolveAndPrepareAndCheckSingleFiler<RecoveryData>(new S3DirectoryConfiguration(Bucket, "dir2"))).Filer);
+
+        // The server ignores the range.
+        this.server.Intercept = x => x.Method == "GET" ? new(200, [1, 2, 3]) : null;
+        Assert.Equal(CrystalResult.FileOperationError, (await filer.ReadAsync("dir/a", 1, 1)).Result);
+
+        // The objects are not deleted.
+        this.server.Intercept = x => x.Method == "POST" ? new(202) : null;
+        Assert.Equal(CrystalResult.FileOperationError, await filer.DeleteDirectoryAsync("dir", true));
+        Assert.Equal([1, 2, 3], this.server.Get(Bucket, "dir/a"));
+
+        this.server.Intercept = null;
+    }
+
+    [Fact]
+    public async Task RequestsAreCanceledWhenTheFilerIsTerminated()
+    {
+        var filer = await this.CreateFiler("dir/");
+        this.server.Put(Bucket, "dir/a", [1]);
+        using var release = new ManualResetEventSlim();
+        this.server.Intercept = _ =>
+        {// The server does not respond.
+            release.Wait(TestContext.Current.CancellationToken);
+            return null;
+        };
+        try
+        {
+            ((FilerBase)filer).MaxConcurrentTasks = 5;
+            Task<CrystalResult>[] tasks =
+            [
+                filer.DeleteDirectoryAsync("dir/sub", true), // Waits for the operations that were queued before.
+                filer.WriteAsync("dir/write", 0, BytePool.RentedReadOnlyMemory.CreateFrom([1])),
+                Read(),
+                filer.DeleteAsync("dir/delete"),
+                List(),
+            ];
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            while (this.server.Requests.Length < tasks.Length)
+            {
+                await Task.Delay(5, timeout.Token);
+            }
+
+            ((FilerBase)filer).RequestTermination();
+            Assert.All(await Task.WhenAll(tasks).WaitAsync(timeout.Token), x => Assert.Equal(CrystalResult.Aborted, x)); // Not NotFound, or an empty list
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        async Task<CrystalResult> Read()
+            => (await filer.ReadAsync("dir/a", 0, -1)).Result;
+
+        async Task<CrystalResult> List()
+            => (await filer.TryListAsync("dir/")).Result;
+    }
+
+    [Fact]
     public async Task AccessIsCheckedUntilItSucceeds()
     {
         var control = this.CreateControl(supplementFile: new LocalFileConfiguration("supplement"));
@@ -159,6 +231,120 @@ public sealed class S3FilerTest : IClassFixture<S3TestServer>, IAsyncDisposable
         Assert.Equal(2, this.server.WriteTests.Length);
         Assert.NotNull((await control.ResolveAndPrepareAndCheckSingleFiler<RecoveryData>(new S3DirectoryConfiguration(Bucket, "dir2"))).Filer);
         Assert.Equal(["dir/Write.test", "dir/Write.test", "dir2/Write.test"], this.server.WriteTests.Select(x => x.Key));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task JournalIsPreparedAgainAfterTheKeyHasBeenAdded(bool isBackup)
+    {
+        var directory = new S3DirectoryConfiguration(Bucket, "journal");
+        var control = this.CreateControl(
+            x => x.SetJournal(isBackup ? new SimpleJournalConfiguration(new LocalDirectoryConfiguration("journal")) { BackupDirectoryConfiguration = directory, } : new SimpleJournalConfiguration(directory)),
+            new LocalFileConfiguration("supplement"));
+        Assert.Equal(CrystalResult.NoAccess, await control.PrepareAndLoad(false));
+        Assert.True(control.StorageKey.AddKey(Bucket, new AccessKeyPair("dummy-id", "dummy-secret")));
+        this.server.Intercept = x => x.Method == "GET" ? S3TestServer.Error(403, "AccessDenied") : null;
+        Assert.Equal(CrystalResult.FileOperationError, await control.PrepareAndLoad(false)); // The files cannot be listed.
+        this.server.Intercept = null;
+        Assert.Equal(CrystalResult.Success, await control.PrepareAndLoad(false));
+        control.Journal!.AddWaypoint();
+        Assert.Equal(CrystalResult.Success, await control.Journal.StoreData(cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Single(this.server.GetKeys(Bucket), x => x.StartsWith("journal/"));
+    }
+
+    [Fact]
+    public async Task ReplacedKeyIsUsedByTheNextRequest()
+    {
+        var filer = await this.CreateFiler("dir/");
+        Assert.Equal(CrystalResult.Success, await filer.WriteAsync("dir/a", 0, BytePool.RentedReadOnlyMemory.CreateFrom([1])));
+        Assert.Contains("Credential=dummy-id/", this.server.Requests[^1].Headers["Authorization"]);
+
+        this.server.Intercept = x => x.Headers["Authorization"].Contains("Credential=new-id/") ? null : S3TestServer.Error(403, "InvalidAccessKeyId"); // The previous key is deactivated.
+        Assert.Equal(CrystalResult.FileOperationError, await filer.WriteAsync("dir/a", 0, BytePool.RentedReadOnlyMemory.CreateFrom([2])));
+        Assert.True(this.control!.StorageKey.AddKey(Bucket, new AccessKeyPair("new-id", "new-secret")));
+        Assert.Equal(CrystalResult.Success, await filer.WriteAsync("dir/a", 0, BytePool.RentedReadOnlyMemory.CreateFrom([3])));
+        Assert.Equal([3], this.server.Get(Bucket, "dir/a"));
+        Assert.Single((await filer.TryListAsync("dir/a")).List);
+    }
+
+    [Fact]
+    public async Task CorrectedKeyIsUsedByTheNextPreparation()
+    {
+        var control = this.CreateControl(supplementFile: new LocalFileConfiguration("supplement"));
+        Assert.Equal(CrystalResult.Success, await control.PrepareAndLoad(false));
+        var crystal = control.CreateCrystal<RecoveryData>(new(new S3FileConfiguration(Bucket, "dir/data")));
+        this.server.Intercept = x => x.Headers["Authorization"].Contains("Credential=wrong-id/") ? S3TestServer.Error(403, "InvalidAccessKeyId") : null;
+        Assert.True(control.StorageKey.AddKey(Bucket, new AccessKeyPair("wrong-id", "wrong-secret")));
+        Assert.Equal(CrystalResult.NoAccess, await crystal.PrepareAndLoad(false));
+        Assert.True(control.StorageKey.AddKey(Bucket, new AccessKeyPair("right-id", "right-secret")));
+        Assert.Equal(CrystalResult.Success, await crystal.PrepareAndLoad(false));
+
+        // A directory is checked again with another key.
+        Assert.True(control.StorageKey.AddKey(Bucket, new AccessKeyPair("wrong-id", "wrong-secret")));
+        Assert.Null((await control.ResolveAndPrepareAndCheckSingleFiler<RecoveryData>(new S3FileConfiguration(Bucket, "dir/data"))).Filer);
+        this.server.Intercept = null;
+    }
+
+    [Fact]
+    public async Task PreviousVersionIsUsedWhenTheLatestObjectIsTooShort()
+    {
+        var data = await Start();
+        await Modify(data.PointA, 10);
+        await this.control!.Store(TestContext.Current.CancellationToken);
+        var previous = GetFiles();
+        await Modify(data.PointA, 20);
+        await this.Stop();
+        var latest = Assert.Single(GetFiles().Except(previous));
+        this.server.Put(Bucket, latest, this.server.Get(Bucket, latest)![..^1]);
+
+        data = await Start();
+        Assert.Equal(10, (await data.PointA.TryGet())?.First);
+
+        async Task<RecoveryPoints> Start()
+        {// Two versions of each storage point are kept, and there is no journal.
+            var storage = new SimpleStorageConfiguration(new S3DirectoryConfiguration(Bucket, "storage")) { NumberOfHistoryFiles = 2, };
+            var control = this.CreateControl(x => x.AddCrystal<RecoveryPoints>(new(new S3FileConfiguration(Bucket, "data/points"), storage)));
+            control.StorageKey.AddKey(Bucket, new AccessKeyPair("dummy-id", "dummy-secret"));
+            Assert.Equal(CrystalResult.Success, await control.PrepareAndLoad(false));
+            return control.GetCrystal<RecoveryPoints>().Data;
+        }
+
+        string[] GetFiles()
+            => this.server.GetKeys(Bucket).Where(x => x.StartsWith("storage/") && x.Length == "storage/00/000000".Length).ToArray();
+    }
+
+    [Fact]
+    public async Task DataIsStoredInTheRootOfTheBucket()
+    {
+        var points = await Start();
+        points.Value = 1;
+        await Modify(points.PointA, 10);
+        await Modify(points.PointB, 20);
+        await this.Stop();
+
+        points = await Start();
+        Assert.Equal(1, points.Value);
+        Assert.Equal(10, (await points.PointA.TryGet())?.First);
+        Assert.Equal(20, (await points.PointB.TryGet())?.First);
+
+        // Only the files of the crystal and its storage are deleted.
+        this.server.Put(Bucket, "ab/other", [1]);
+        this.server.Put(Bucket, "other", [1]);
+        this.server.Intercept = x => x.Query.TryGetValue("prefix", out var prefix) && prefix.Length == 3 ? S3TestServer.Error(403, "AccessDenied") : null;
+        Assert.Equal(CrystalResult.FileOperationError, await this.control!.GetCrystal<RecoveryPoints>().Delete()); // The files in the directories (e.g. "0a/") cannot be listed.
+        this.server.Intercept = null;
+        Assert.Equal(CrystalResult.Success, await this.control.GetCrystal<RecoveryPoints>().Delete());
+        Assert.Equal(["ab/other", "other", "supplement"], this.server.GetKeys(Bucket));
+
+        async Task<RecoveryPoints> Start()
+        {
+            var root = new S3DirectoryConfiguration(Bucket, string.Empty);
+            var control = this.CreateControl(x => x.AddCrystal<RecoveryPoints>(new(root.CombineFile("points"), new SimpleStorageConfiguration(root))));
+            control.StorageKey.AddKey(Bucket, new AccessKeyPair("dummy-id", "dummy-secret"));
+            Assert.Equal(CrystalResult.Success, await control.PrepareAndLoad(false));
+            return control.GetCrystal<RecoveryPoints>().Data;
+        }
     }
 
     [Theory]
@@ -283,6 +469,19 @@ public sealed class S3FilerTest : IClassFixture<S3TestServer>, IAsyncDisposable
         Assert.Equal(10, (await data.PointA.TryGet())?.First);
     }
 
+    [Fact]
+    public async Task OlderSnapshotsAreNotRegardedAsLostIfTheyCannotBeListed()
+    {
+        var data = await this.Start(1);
+        data.Value = 1;
+        await this.Stop();
+        this.server.Intercept = x => x.Method == "GET" && x.Query.TryGetValue("prefix", out var prefix) && prefix.StartsWith("data/") ? S3TestServer.Error(403, "AccessDenied") : null;
+        Assert.Equal(CrystalResult.FileOperationError, await this.TryStart(0)); // The histories have been disabled, and there is no file without history yet.
+        this.server.Intercept = null;
+        Assert.Equal(CrystalResult.Success, await this.control!.PrepareAndLoad(false));
+        Assert.Equal(1, this.control.GetCrystal<RecoveryPoints>().Data.Value);
+    }
+
     [Theory]
     [InlineData("data/")]
     [InlineData("storage/")]
@@ -299,6 +498,8 @@ public sealed class S3FilerTest : IClassFixture<S3TestServer>, IAsyncDisposable
         Assert.NotEqual(CrystalState.Deleted, crystal.State);
         Assert.Equal(CrystalResult.FileOperationError, await crystal.Delete());
         Assert.Contains(this.server.GetKeys(Bucket), x => x.StartsWith(directory));
+        this.server.Intercept = x => x.Method == "GET" && x.Query.TryGetValue("prefix", out var prefix) && prefix.StartsWith(directory) ? S3TestServer.Error(403, "AccessDenied") : null;
+        Assert.Equal(CrystalResult.FileOperationError, await crystal.Delete()); // The files are not listed.
 
         this.server.Intercept = null;
         Assert.Equal(CrystalResult.Success, await crystal.Delete());

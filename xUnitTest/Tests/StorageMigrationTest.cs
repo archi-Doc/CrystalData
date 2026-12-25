@@ -2,6 +2,7 @@
 
 using System.Collections.Concurrent;
 using System.Reflection;
+using Arc.Collections;
 using Arc.Threading;
 using CrystalData;
 using CrystalData.Filer;
@@ -94,6 +95,7 @@ public partial class PlainMigrationNode
 public class StorageMigrationTest
 {
     private const int LongLength = 30_000; // Exceeds the maximum length of a journal record.
+    private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30); // The timeout of a file operation on the system clock.
 
     [Theory]
     [InlineData("Background", false, 1, "")]
@@ -106,6 +108,7 @@ public class StorageMigrationTest
     [InlineData("StoreAndRip", true, LongLength, "journal/")]
     [InlineData("Access", true, 1, "storage/")]
     [InlineData("Access", true, LongLength, "storage/")]
+    [InlineData("AccessTwice", true, LongLength, "storage/")]
     [InlineData("Add", true, LongLength, "storage/")]
     public async Task DataIsCompleteAfterACrashAtAnyTime(string operation, bool hasJournal, int length, string slowFiles)
     {
@@ -152,6 +155,7 @@ public class StorageMigrationTest
             switch (operation)
             {
                 case "Access":
+                case "AccessTwice":
                     await item.Text.TryGet();
                     using (var dataScope = await item.Point.TryLock())
                     {
@@ -159,7 +163,14 @@ public class StorageMigrationTest
                         dataScope.Data.Value = 2;
                     }
 
-                    await control.StoreJournal(); // The journal refers to the storage, but the crystal has not been saved.
+                    await control.StoreJournal(); // The journal does not wait for the files.
+                    if (operation == "AccessTwice")
+                    {
+                        Assert.True(await item.Point.StoreData(StoreMode.StoreOnly)); // The journal refers to the storage, but the crystal has not been saved.
+                        Assert.Equal(length, (await root.Point.TryGet())!.Items.Sum(x => x.Text.TryGet().AsTask().Result!.Length));
+                        await control.StoreJournal();
+                    }
+
                     return;
                 case "Add":
                     using (root.Items.LockObject.EnterScope())
@@ -245,7 +256,7 @@ public class StorageMigrationTest
             AddItem(control.GetCrystal<MigrationRoot>().Data.Items, i).Text.Set(i.ToString());
         }
 
-        // It takes longer than the timeout to write all files.
+        // It takes longer than the timeout to write all files: the device needs 30 milliseconds for each of them.
         await session.Stop();
         control = await session.Start<MigrationRoot>(true, "storage/", TimeSpan.FromSeconds(1));
         var crystal = control.GetCrystal<MigrationRoot>();
@@ -261,6 +272,32 @@ public class StorageMigrationTest
         {
             Assert.Equal(i == count - 1 ? null : i.ToString(), await items.IdChain.FindFirst(i)!.Text.TryGet());
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DataIsKeptAfterATimeout(bool isStoredAgain)
+    {
+        await using var session = new Session(false);
+        var control = await session.Start<MigrationRoot>(false);
+        AddItem(control.GetCrystal<MigrationRoot>().Data.Items, 1).Text.Set("1");
+        await session.Stop();
+
+        // The device needs longer than the timeout to write the file, so the crystal must not be saved without the data.
+        control = await session.Start<MigrationRoot>(true, timeout: TimeSpan.FromSeconds(1));
+        var crystal = control.GetCrystal<MigrationRoot>();
+        session.Device!.WriteTime = TimeSpan.FromSeconds(2);
+        Assert.Equal(CrystalResult.FileOperationError, await crystal.StoreData(StoreMode.StoreOnly, TestContext.Current.CancellationToken));
+        if (isStoredAgain)
+        {
+            session.Device.WriteTime = TimeSpan.FromMilliseconds(30);
+            Assert.Equal(CrystalResult.Success, await crystal.StoreData(StoreMode.StoreOnly, TestContext.Current.CancellationToken));
+        }
+
+        await session.Crash();
+        control = await session.Start<MigrationRoot>(true);
+        Assert.Equal("[1 11]", await DescribeItems(control.GetCrystal<MigrationRoot>().Data.Items));
     }
 
     [Theory]
@@ -499,6 +536,377 @@ public class StorageMigrationTest
         Assert.Equal($"[1 a{LongLength}]", await DescribeItems(root.Items));
     }
 
+    [Theory]
+    [InlineData("Access", false)] // The identifier of the point is recorded for a member of the crystal.
+    [InlineData("AccessItem", false)] // The same for a member of an object in a collection.
+    [InlineData("AccessNode", false)] // The data contains another point, which is also moved.
+    [InlineData("AccessNode", true)] // Only the file of the other point cannot be written.
+    [InlineData("StoreNode", true)] // The data that contains the other point must not be saved, either.
+    [InlineData("Add", false)] // The identifier is a part of the record that adds an object to a collection.
+    public async Task DataIsRestoredFromTheSnapshotIfItsFileCannotBeWritten(string operation, bool isPartial)
+    {
+        await using var scope = new RecoveryScope();
+        await CreateLongData(scope);
+        var snapshots = scope.GetSnapshots(scope.DataDirectory, nameof(MigrationRoot));
+        ControlledFiler? filer = default;
+        scope.Preparing = x => filer = new(x, work => ControlledFiler.IsStorageFile(work) && (!isPartial || work.WriteData.Memory.Length >= LongLength));
+        var control = await scope.Start(x => Add<MigrationRoot>(x, scope, true));
+        filer!.Continue(ControlledFiler.WriteMode.Reject);
+        var root = control.GetCrystal<MigrationRoot>().Data;
+        var item = Assert.Single(root.Items);
+        switch (operation)
+        {
+            case "Access":
+                Assert.Equal(LongLength, (await root.Text.TryGet())?.Length);
+                break;
+            case "AccessItem":
+                Assert.Equal(LongLength, (await item.Text.TryGet())?.Length);
+                break;
+            case "AccessNode":
+                Assert.Equal(1, (await item.Point.TryGet())?.Value);
+                break;
+            case "StoreNode":
+                Assert.Equal(1, (await item.Point.TryGet())?.Value);
+                await Assert.ThrowsAsync<IOException>(() => control.Store(TestContext.Current.CancellationToken));
+                break;
+            default:
+                using (root.Items.LockObject.EnterScope())
+                {
+                    root.Items.Remove(item);
+                    root.Items.Add(item);
+                }
+
+                break;
+        }
+
+        // The process ends after the journal has been saved. The previous snapshot contains the only copy of the data.
+        await filer.WriteStarted.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        await scope.WaitForFiler();
+        for (var i = 0; i < 3; i++)
+        {// The failure may not have been processed yet.
+            await control.StoreJournal();
+            await Task.Delay(50, TestContext.Current.CancellationToken);
+        }
+
+        Assert.Equal(snapshots, scope.GetSnapshots(scope.DataDirectory, nameof(MigrationRoot)));
+        await scope.Crash(false);
+        await AssertLongData(scope, 1);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)] // The metadata refers to the unfinished files.
+    [InlineData(true, true)] // The same, and the metadata is newer than the journal.
+    public async Task JournalIsSavedWhileDataIsBeingMoved(bool isMetadataSaved, bool isJournalSavedBefore)
+    {
+        await using var scope = new RecoveryScope { Options = new() { FilerTimeout = TimeSpan.FromMinutes(1), }, }; // The files are not written before the test continues.
+        await CreateLongData(scope);
+        ControlledFiler? filer = default;
+        scope.Preparing = x => filer = new(x, ControlledFiler.IsStorageFile);
+        var control = await scope.Start(x => Add<MigrationRoot>(x, scope, true));
+        filer!.Block();
+        var crystal = control.GetCrystal<MigrationRoot>();
+        await AccessLongData(crystal.Data);
+        crystal.Data.Value = 2;
+        if (isJournalSavedBefore)
+        {
+            await control.StoreJournal();
+        }
+
+        if (isMetadataSaved)
+        {
+            Assert.Equal(CrystalResult.Success, await crystal.Storage.StoreData(StoreMode.StoreOnly, TestContext.Current.CancellationToken));
+        }
+
+        if (!isJournalSavedBefore)
+        {// The change is saved, although the files have not been written.
+            await control.StoreJournal().WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        }
+
+        // The process ends before the files are written.
+        filer.Continue(ControlledFiler.WriteMode.Lose);
+        await scope.Crash(false);
+        Assert.Empty(scope.GetStorageFiles());
+        await AssertLongData(scope, 2);
+    }
+
+    [Fact]
+    public async Task MapDoesNotReferToUnfinishedFilesWithoutAJournal()
+    {
+        await using var scope = new RecoveryScope { HasJournal = false, Options = new() { FilerTimeout = TimeSpan.FromMinutes(1), }, };
+        await CreateLongData(scope);
+        ControlledFiler? filer = default;
+        scope.Preparing = x => filer = new(x, ControlledFiler.IsStorageFile);
+        var control = await scope.Start(x => Add<MigrationRoot>(x, scope, true), false);
+        filer!.Block();
+        var crystal = control.GetCrystal<MigrationRoot>();
+        await AccessLongData(crystal.Data);
+        var map = (ICrystal)crystal.Storage.GetType().GetField("mapCrystal", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(crystal.Storage)!;
+        var task = map.StoreData(StoreMode.StoreOnly, TestContext.Current.CancellationToken); // Serializes the map before it returns.
+        filer.Continue(ControlledFiler.WriteMode.Reject);
+        Assert.Equal(CrystalResult.FileOperationError, await task);
+        await scope.Crash(false);
+
+        Directory.CreateDirectory(Path.Combine(scope.StorageDirectory, "00"));
+        File.WriteAllText(Path.Combine(scope.StorageDirectory, "00", "000001"), "unlisted");
+        await AssertLongData(scope, 1); // The unlisted file is deleted.
+    }
+
+    [Fact]
+    public async Task JournalIsSavedAfterTheDataOfAnAddedObjectHasBeenWritten()
+    {
+        await using var scope = new RecoveryScope();
+        await CreateLongData(scope);
+        var snapshots = scope.GetSnapshots(scope.DataDirectory, nameof(MigrationRoot));
+        ControlledFiler? filer = default;
+        scope.Preparing = x => filer = new(x, ControlledFiler.IsStorageFile);
+        var control = await scope.Start(x => Add<MigrationRoot>(x, scope, true));
+        filer!.Continue(ControlledFiler.WriteMode.Reject);
+        var root = control.GetCrystal<MigrationRoot>().Data;
+        var item = Assert.Single(root.Items);
+        using (root.Items.LockObject.EnterScope())
+        {// The record of the item refers to the storage, which cannot be written.
+            root.Items.Remove(item);
+            root.Items.Add(item);
+        }
+
+        root.Value = 2;
+        var books = Directory.GetFiles(scope.JournalDirectory);
+        for (var i = 0; i < 3; i++)
+        {
+            await control.StoreJournal();
+            Assert.Equal(books, Directory.GetFiles(scope.JournalDirectory));
+        }
+
+        // The data is written again when the storage is available.
+        filer.Continue(ControlledFiler.WriteMode.Write);
+        Assert.True(await item.Text.StoreData(StoreMode.StoreOnly));
+        Assert.True(await item.Point.StoreData(StoreMode.StoreOnly));
+        await control.StoreJournal();
+        Assert.NotEqual(books, Directory.GetFiles(scope.JournalDirectory));
+        Assert.Equal(snapshots, scope.GetSnapshots(scope.DataDirectory, nameof(MigrationRoot)));
+        await scope.Crash(false);
+        await AssertLongData(scope, 2);
+    }
+
+    [Fact]
+    public async Task FileThatCouldNotBeWrittenIsNotUsedAsAnOlderVersion()
+    {
+        await using var scope = new RecoveryScope { StorageHistoryFiles = 2, };
+        await CreateLongData(scope);
+        ControlledFiler? filer = default;
+        scope.Preparing = x => filer = new(x, ControlledFiler.IsStorageFile);
+        var control = await scope.Start(x => Add<MigrationRoot>(x, scope, true), false);
+        filer!.Block();
+        await AccessLongData(control.GetCrystal<MigrationRoot>().Data);
+        await control.StoreJournal(); // Contains the location of the first files.
+        filer.Continue(ControlledFiler.WriteMode.Reject);
+        await Assert.ThrowsAsync<IOException>(() => control.GetCrystal<MigrationRoot>().Data.Text.StoreData(StoreMode.StoreOnly));
+
+        // The data is written to other files. The metadata is restored from the journal.
+        filer.Continue(ControlledFiler.WriteMode.Write);
+        Assert.Equal(CrystalResult.Success, await control.GetCrystal<MigrationRoot>().StoreData(StoreMode.StoreOnly, TestContext.Current.CancellationToken));
+        await scope.Crash();
+        await AssertLongData(scope, 1);
+    }
+
+    [Fact]
+    public async Task MovedDataIsFoundIfTheRecordOfItsFileIsLost()
+    {
+        await using var scope = new RecoveryScope { HasBackgroundTask = false, };
+        await CreateLongData(scope);
+        ControlledFiler? filer = default;
+        scope.Preparing = x => filer = new(x, ControlledFiler.IsStorageFile);
+        var control = await scope.Start(x => Add<MigrationRoot>(x, scope, true));
+        filer!.Block();
+        await AccessLongData(control.GetCrystal<MigrationRoot>().Data);
+        await control.StoreJournal(); // The files have not been written yet.
+        var journal = Directory.GetFiles(scope.JournalDirectory);
+        filer.Continue(ControlledFiler.WriteMode.Write);
+        Assert.Equal(CrystalResult.Success, await control.GetCrystal<MigrationRoot>().StoreData(StoreMode.StoreOnly, TestContext.Current.CancellationToken));
+        var lostFiles = Directory.GetFiles(scope.JournalDirectory).Except(journal).ToArray();
+        Assert.NotEmpty(lostFiles);
+        control.GetCrystal<MigrationRoot>().Data.Value = 2;
+        await scope.Crash();
+
+        // The snapshot refers to the moved data, so the points must not be regarded as unfinished.
+        Array.ForEach(lostFiles, File.Delete);
+        scope.Preparing = null;
+        for (var i = 0; i < 2; i++)
+        {
+            control = await scope.Start(x => Add<MigrationRoot>(x, scope, true));
+            await AccessLongData(control.GetCrystal<MigrationRoot>().Data);
+            await scope.Stop();
+        }
+    }
+
+    [Fact]
+    public async Task PointAssignedDuringTheMoveIsNotReplaced()
+    {
+        await using var scope = new RecoveryScope { HasBackgroundTask = false, };
+        await CreateLongData(scope);
+        ControlledFiler? filer = default;
+        scope.Preparing = x => filer = new(x, ControlledFiler.IsStorageFile);
+        var control = await scope.Start(x => Add<MigrationRoot>(x, scope, true));
+        filer!.Block();
+        var root = control.GetCrystal<MigrationRoot>().Data;
+        var text = root.Text;
+        Assert.Equal(LongLength, (await text.TryGet())?.Length);
+        root.Text = new();
+        root.Text.Set("new");
+
+        // The new location of the previous data is recorded after the assignment.
+        filer.Continue(ControlledFiler.WriteMode.Write);
+        Assert.True(await text.StoreData(StoreMode.StoreOnly));
+        await scope.Crash();
+        scope.Preparing = null;
+        control = await scope.Start(x => Add<MigrationRoot>(x, scope, true));
+        Assert.Equal("new", await control.GetCrystal<MigrationRoot>().Data.Text.TryGet());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // The first file cannot be written.
+    public async Task ChangesOfMovedDataAreRestoredFromTheJournal(bool isRepeated)
+    {
+        await using var scope = new RecoveryScope();
+        await CreateLongData(scope);
+        var snapshots = scope.GetSnapshots(scope.DataDirectory, nameof(MigrationRoot));
+        ControlledFiler? filer = default;
+        scope.Preparing = x => filer = new(x, ControlledFiler.IsStorageFile);
+        var control = await scope.Start(x => Add<MigrationRoot>(x, scope, true));
+        filer!.Block();
+        var point = Assert.Single(control.GetCrystal<MigrationRoot>().Data.Items).Point;
+        await SetValue(point, 2); // The file does not contain this change.
+        await filer.WriteStarted.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        if (isRepeated)
+        {
+            filer.Continue(ControlledFiler.WriteMode.Reject);
+            await Assert.ThrowsAsync<IOException>(() => point.StoreData(StoreMode.StoreOnly));
+        }
+
+        filer.Continue(ControlledFiler.WriteMode.Write);
+        Assert.True(await point.StoreData(StoreMode.StoreOnly)); // Waits until the data has been moved.
+        await SetValue(point, 3);
+
+        // The crystal is not saved after the data has been moved.
+        Assert.Equal(snapshots, scope.GetSnapshots(scope.DataDirectory, nameof(MigrationRoot)));
+        await scope.Crash();
+        scope.Preparing = null;
+        control = await scope.Start(x => Add<MigrationRoot>(x, scope, true));
+        var root = control.GetCrystal<MigrationRoot>().Data;
+        Assert.Equal($"[1 a{LongLength}<3[2 b{LongLength}]>]", await DescribeItems(root.Items));
+
+        static async Task SetValue(StoragePoint<RandomNode> point, int value)
+        {
+            using var dataScope = await point.TryLock();
+            Assert.True(dataScope.IsValid);
+            dataScope.Data.Value = value;
+        }
+    }
+
+    [Theory]
+    [InlineData(100, false)]
+    [InlineData(100, true)]
+    [InlineData(20_000, false)] // Too large for the journal
+    [InlineData(20_000, true)]
+    public async Task MovedDataIsFoundIfTheLatestSnapshotIsLost(int length, bool isCrashed)
+    {// The data of the crystal is a storage point, so the move is recorded for the crystal itself.
+        await using var scope = new RecoveryScope { HasStorage = false, NumberOfHistoryFiles = 3, StorageHistoryFiles = 2, };
+        var control = await scope.Start(x => x.Add<StoragePoint<string>>());
+        control.GetCrystal<StoragePoint<string>>().Data.Set(new('a', length));
+        await scope.Stop();
+
+        scope.HasStorage = true;
+        control = await scope.Start(x => x.Add<StoragePoint<string>>());
+        var point = control.GetCrystal<StoragePoint<string>>().Data;
+        Assert.Equal(new('a', length), await point.TryGet());
+        await control.Store(TestContext.Current.CancellationToken);
+        point.Set(new('b', length));
+        await control.Store(TestContext.Current.CancellationToken);
+        await (isCrashed ? scope.Crash() : scope.Stop());
+
+        File.Delete(scope.GetSnapshots(scope.DataDirectory, typeof(StoragePoint<string>).Name)[^1]);
+        control = await scope.Start(x => x.Add<StoragePoint<string>>());
+        Assert.Equal(point.PointId, control.GetCrystal<StoragePoint<string>>().Data.PointId);
+        Assert.Equal(new('b', length), await control.GetCrystal<StoragePoint<string>>().Data.TryGet());
+    }
+
+    [Theory]
+    [InlineData(ControlledFiler.WriteMode.Write)]
+    [InlineData(ControlledFiler.WriteMode.Reject)]
+    [InlineData(ControlledFiler.WriteMode.Lose)]
+    public async Task DataDeletedDuringTheMoveIsNotRestoredFromTheSnapshot(ControlledFiler.WriteMode mode)
+    {
+        await using var scope = new RecoveryScope();
+        await CreateLongData(scope);
+        ControlledFiler? filer = default;
+        scope.Preparing = x => filer = new(x, ControlledFiler.IsStorageFile);
+        var control = await scope.Start(x => Add<MigrationRoot>(x, scope, true));
+        filer!.Block();
+        var root = control.GetCrystal<MigrationRoot>().Data;
+        await AccessLongData(root);
+        await root.Text.DeleteData();
+        await Assert.Single(root.Items).Point.DeleteData();
+        await control.StoreJournal().WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        filer.Continue(mode);
+        await scope.Crash(false);
+        scope.Preparing = null;
+        control = await scope.Start(x => Add<MigrationRoot>(x, scope, true));
+        root = control.GetCrystal<MigrationRoot>().Data;
+        Assert.Null(await root.Text.TryGet());
+        Assert.Equal($"[1 a{LongLength}]", await DescribeItems(root.Items));
+    }
+
+    /// <summary>
+    /// Saves data that is too large for the journal in a crystal without a storage.
+    /// </summary>
+    private static async Task CreateLongData(RecoveryScope scope)
+    {
+        var control = await scope.Start(x => Add<MigrationRoot>(x, scope, false));
+        var root = control.GetCrystal<MigrationRoot>().Data;
+        root.Value = 1;
+        root.Text.Set(new('t', LongLength));
+        var item = AddItem(root.Items, 1);
+        item.Text.Set(new('a', LongLength));
+        using (var dataScope = await item.Point.TryLock())
+        {
+            Assert.True(dataScope.IsValid);
+            dataScope.Data.Value = 1;
+            AddItem(dataScope.Data.Items, 2).Text.Set(new('b', LongLength));
+        }
+
+        await scope.Stop();
+    }
+
+    private static async Task AccessLongData(MigrationRoot root)
+    {
+        Assert.Equal(LongLength, (await root.Text.TryGet())?.Length);
+        Assert.Equal($"[1 a{LongLength}<1[2 b{LongLength}]>]", await DescribeItems(root.Items));
+    }
+
+    /// <summary>
+    /// Restarts after a crash, and verifies that the data is complete, can be saved, and that the crash has left no files.
+    /// </summary>
+    private static async Task AssertLongData(RecoveryScope scope, int value)
+    {
+        scope.Preparing = null;
+        scope.AgeFiles();
+        var control = await scope.Start(x => Add<MigrationRoot>(x, scope, true));
+        await scope.CleanStorages();
+        Assert.False(File.Exists(Path.Combine(scope.StorageDirectory, "KeepUnlistedFiles.txt"))); // No file is regarded as lost.
+        for (var i = 0; i < 2; i++)
+        {
+            var root = control.GetCrystal<MigrationRoot>().Data;
+            Assert.Equal(value, root.Value);
+            await AccessLongData(root);
+            await scope.Stop();
+            Assert.Equal(4, scope.GetStorageFiles().Length);
+            Assert.Equal(scope.GetStorageFiles().Order(), scope.GetFilesInSavedMap().Order()); // No unused points
+            control = await scope.Start(x => Add<MigrationRoot>(x, scope, true));
+        }
+    }
+
     private static void Add<TData>(RecoveryScope.Registration registration, RecoveryScope scope, bool hasStorage)
         where TData : class, ITinyhandSerializable<TData>, ITinyhandReconstructable<TData>
     {
@@ -598,12 +1006,25 @@ public class StorageMigrationTest
 
         public bool HasJournal => hasJournal;
 
+        /// <summary>
+        /// Gets the device that measures the timeout of the current session, or <see langword="null"/> if the system clock is used.
+        /// </summary>
+        public SlowDevice? Device { get; private set; }
+
+        /// <summary>
+        /// Starts a session.
+        /// </summary>
+        /// <typeparam name="TData">The type of the data.</typeparam>
+        /// <param name="hasStorage">Whether the crystal has a storage.</param>
+        /// <param name="slowFiles">The first part of the paths that are written and deleted slowly, or empty.</param>
+        /// <param name="timeout">The timeout of a file operation, which is measured by a <see cref="SlowDevice"/>, or <see langword="null"/> for the default timeout of the system clock.</param>
+        /// <returns>The control.</returns>
         public async Task<CrystalControl> Start<TData>(bool hasStorage, string slowFiles = "", TimeSpan? timeout = null)
             where TData : class, ITinyhandSerializable<TData>, ITinyhandReconstructable<TData>
         {
             var product = new CrystalUnit.Builder().ConfigureCrystal(context =>
             {
-                context.SetCrystalOptions(new() { DataDirectory = this.directory, SaveDelay = TimeSpan.FromSeconds(1), FilerTimeout = timeout ?? TimeSpan.FromSeconds(30), });
+                context.SetCrystalOptions(new() { DataDirectory = this.directory, SaveDelay = TimeSpan.FromSeconds(1), FilerTimeout = timeout ?? DefaultTimeout, });
                 if (hasJournal)
                 {
                     context.SetJournal(new SimpleJournalConfiguration(new LocalDirectoryConfiguration("journal")));
@@ -616,7 +1037,8 @@ public class StorageMigrationTest
             }).Build();
             this.control = product.Context.ServiceProvider.GetRequiredService<CrystalControl>();
             this.filer = new(this.control.Root, this.directory, slowFiles);
-            typeof(CrystalControl).GetField("localFiler", PrivateFlags)!.SetValue(this.control, this.filer);
+            this.Device = timeout is null ? default : new(this.filer);
+            typeof(CrystalControl).GetField("localFiler", PrivateFlags)!.SetValue(this.control, (IFiler?)this.Device ?? this.filer);
             Assert.Equal(CrystalResult.Success, await this.control.PrepareAndLoad(false));
             return this.control;
         }
@@ -632,6 +1054,9 @@ public class StorageMigrationTest
             var core = (ExecutionCore)typeof(CrystalControl).GetField("crystalControlCore", PrivateFlags)!.GetValue(this.control)!;
             core.RequestTermination();
             Assert.True(await core.WaitForTerminationAsync(TimeSpan.FromSeconds(10), cancellationToken: TestContext.Current.CancellationToken));
+
+            // The filer is not terminated with the control, so the queued operations (e.g. deletions) are waited for. Otherwise, the files would be changed after the crash.
+            await ((IFiler)this.filer!).FlushAsync(false);
             Assert.True(await this.control!.Root.WaitForTerminationAsync(TimeSpan.FromSeconds(10), cancellationToken: TestContext.Current.CancellationToken));
             this.control = null;
         }
@@ -772,5 +1197,63 @@ public class StorageMigrationTest
             public override string ToString()
                 => (data is null ? "Delete " : "Write ") + path;
         }
+    }
+
+    /// <summary>
+    /// Simulates a slow device that writes one file at a time, in the order of the requests.<br/>
+    /// The timeout of a write is compared with the time that the device needs, not with the system clock, so that the result does not depend on the speed of the machine.
+    /// </summary>
+    private sealed class SlowDevice(IFiler filer) : IFiler
+    {
+        private int numberOfWrites; // The writes that have been requested, and have not been completed.
+
+        /// <summary>
+        /// Gets or sets the time that the device needs to write a file.
+        /// </summary>
+        public TimeSpan WriteTime { get; set; } = TimeSpan.FromMilliseconds(30);
+
+        public bool SupportsPartialWrite => filer.SupportsPartialWrite;
+
+        public Task<CrystalResult> PrepareAndCheck(PrepareParam param, PathConfiguration configuration)
+            => filer.PrepareAndCheck(param, configuration);
+
+        public Task FlushAsync(bool terminate)
+            => filer.FlushAsync(terminate);
+
+        public Task<CrystalMemoryOwnerResult> ReadAsync(string path, long offset, int length, TimeSpan timeout)
+            => filer.ReadAsync(path, offset, length, DefaultTimeout);
+
+        public CrystalResult WriteAndForget(string path, long offset, BytePool.RentedReadOnlyMemory dataToBeShared, bool truncate = true)
+            => filer.WriteAndForget(path, offset, dataToBeShared, truncate);
+
+        public async Task<CrystalResult> WriteAsync(string path, long offset, BytePool.RentedReadOnlyMemory dataToBeShared, TimeSpan timeout, bool truncate = true)
+        {
+            // The device completes this write after the ones that were requested before it.
+            var time = this.WriteTime * Interlocked.Increment(ref this.numberOfWrites);
+            try
+            {
+                var result = await filer.WriteAsync(path, offset, dataToBeShared, DefaultTimeout, truncate);
+                return timeout >= TimeSpan.Zero && time > timeout ? CrystalResult.Aborted : result; // An operation can still be completed after its timeout.
+            }
+            finally
+            {
+                Interlocked.Decrement(ref this.numberOfWrites);
+            }
+        }
+
+        public CrystalResult DeleteAndForget(string path)
+            => filer.DeleteAndForget(path);
+
+        public Task<CrystalResult> DeleteAsync(string path, TimeSpan timeout)
+            => filer.DeleteAsync(path, DefaultTimeout);
+
+        public Task<CrystalResult> DeleteDirectoryAsync(string path, bool recursive, TimeSpan timeout)
+            => filer.DeleteDirectoryAsync(path, recursive, DefaultTimeout);
+
+        public Task<List<PathInformation>> ListAsync(string path, TimeSpan timeout)
+            => filer.ListAsync(path, DefaultTimeout);
+
+        public Task<(CrystalResult Result, List<PathInformation> List)> TryListAsync(string path, TimeSpan timeout)
+            => filer.TryListAsync(path, DefaultTimeout);
     }
 }

@@ -228,6 +228,14 @@ public readonly partial struct StorageId : IEquatable<StorageId>, IComparable<St
     public override int GetHashCode()
         => HashCode.Combine(this.JournalPosition, this.FileId, this.Hash);
 
+    /// <summary>
+    /// Determines whether two identifiers refer to the same file. The journal position of an older version is set when the first later change is known, so it can differ after a replay.
+    /// </summary>
+    /// <param name="other">The other identifier.</param>
+    /// <returns><see langword="true"/> if the files are the same.</returns>
+    internal bool IsSameFile(ref StorageId other)
+        => this.FileId == other.FileId && this.Hash == other.Hash;
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteSpan(Span<byte> span)
     {// The journal position is big-endian so that encoded names sort by position.

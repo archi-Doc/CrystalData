@@ -58,22 +58,22 @@ public class StorageDataTest
         var crystal = await TestHelper.CreateAndStartCrystal<StorageDataClass.GoshujinClass>(true);
 
         var g = crystal.Data;
-        await crystal.StoreData(StoreMode.ForceRelease);
+        await TestHelper.Release(crystal);
         await crystal.CrystalControl.StoreJournal();
 
         // g2: empty
-        await crystal.PrepareAndLoad(false);
+        await TestHelper.Load(crystal);
         var g2 = crystal.Data;
         g2.ObjectEquals(g).IsTrue();
 
         // Save & Test journal
-        await crystal.StoreData(StoreMode.ForceRelease);
+        await TestHelper.Release(crystal);
         await crystal.CrystalControl.StoreJournal();
         var result = await crystal.CrystalControl.TestAllJournals();
         result.IsTrue();
 
         // g3: +1 -1
-        await crystal.PrepareAndLoad(false);
+        await TestHelper.Load(crystal);
         var g3 = crystal.Data;
 
         using (var w = g3.TryLock(1, AcquisitionMode.GetOrCreate)!)
@@ -97,12 +97,12 @@ public class StorageDataTest
             }
         }
 
-        await r.Children.StoreData(StoreMode.ForceRelease);
+        (await r.Children.StoreData(StoreMode.ForceRelease)).IsTrue();
 
         await r.Children.DeleteData();
 
         // Save & Test journal
-        await crystal.StoreData(StoreMode.ForceRelease);
+        await TestHelper.Release(crystal);
         await crystal.CrystalControl.StoreJournal();
         result = await crystal.CrystalControl.TestAllJournals();
         result.IsTrue();
