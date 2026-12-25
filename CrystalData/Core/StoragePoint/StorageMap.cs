@@ -65,7 +65,11 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
     [Key(1)]
     private ulong unsavedPosition; // Lock:StorageControl
 
+    private ulong pointPosition; // Volatile, Lock:StorageControl (write) The journal position after the last record that added or deleted a storage point.
+    private ulong filePosition; // Volatile, Lock:StorageControl (write) The journal position after the last record of a new storage file.
+
     private Dictionary<StorageObject, ulong>? replayedObjects; // The position of the last record that changed the data of each object (null unless the journal is being replayed).
+    private Dictionary<StorageObject, (ulong GapPosition, ulong LastPosition)>? skippedObjects; // The objects that lack an earlier change, so that later ones are not applied: the position of this change, see JournalGap, and of the last record that was not applied.
 
     internal StorageObject.GoshujinClass StorageObjects => this.storageObjects; // Lock:StorageControl
 
@@ -232,9 +236,11 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
     /// <summary>
     /// Restores the storage objects whose files were not available while the journal was being replayed.
     /// </summary>
+    /// <param name="isIncomplete">Whether some records have been lost.</param>
     /// <returns><see langword="true"/> if all changes in the journal are reflected in the data.</returns>
-    internal async Task<bool> CompleteReplay()
+    internal async Task<bool> CompleteReplay(bool isIncomplete)
     {
+        this.CompleteMoves(isIncomplete);
         var result = true;
         if (this.replayedObjects is { } replayedObjects)
         {
@@ -248,7 +254,113 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
             }
         }
 
+        if (this.skippedObjects is { } skippedObjects)
+        {
+            this.skippedObjects = null;
+            foreach (var x in skippedObjects)
+            {
+                if (x.Value.GapPosition != JournalGap.LostRecords)
+                {
+                    x.Key.DiscardChanges(x.Value.GapPosition);
+                }
+            }
+        }
+
         return result;
+    }
+
+    /// <summary>
+    /// Excludes the changes of the existing storage objects that may depend on lost records. The data of an object is changed again when a storage file that was serialized after the lost records, or a record with the complete data follows.
+    /// </summary>
+    /// <param name="position">The position after the lost records.</param>
+    internal void SkipLostRecords(ulong position)
+    {
+        foreach (var x in this.storageObjects)
+        {
+            if (x.storageId0.JournalPosition.CircularCompareTo(position) < 0 &&
+                (x.HasData || !this.TryGetReplayedPosition(x, out _)))
+            {// Otherwise, the storage file does not depend on the lost records, or the data is restored by CompleteReplay().
+                this.skippedObjects ??= new(ReferenceEqualityComparer.Instance);
+                this.skippedObjects[x] = (JournalGap.LostRecords, position - 1);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Determines whether a record must not be applied to the data of a storage object, because the data lacks an earlier change.
+    /// </summary>
+    /// <param name="storageObject">The storage object.</param>
+    /// <param name="reader">The reader positioned after the locator of the object.</param>
+    /// <param name="position">The journal position of the record.</param>
+    /// <returns><see langword="true"/> if the record must not be applied.</returns>
+    internal bool TrySkipRecord(StorageObject storageObject, ref TinyhandReader reader, ulong position)
+    {
+        (ulong GapPosition, ulong LastPosition) skipped = default;
+        this.skippedObjects?.TryGetValue(storageObject, out skipped);
+        if (!JournalGap.Skip(ref reader, position, ref skipped.GapPosition))
+        {
+            return false;
+        }
+        else if (skipped.GapPosition == 0)
+        {
+            this.skippedObjects?.Remove(storageObject);
+        }
+        else
+        {
+            this.skippedObjects ??= new(ReferenceEqualityComparer.Instance);
+            this.skippedObjects[storageObject] = (skipped.GapPosition, position);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Allows changes of a storage object again, since its complete data is available.
+    /// </summary>
+    /// <param name="storageObject">The storage object.</param>
+    /// <param name="position">When this method returns <see langword="true"/>, the position of the last change that has not been applied.</param>
+    /// <returns><see langword="true"/> if the data lacked some changes.</returns>
+    internal bool TryResumeChanges(StorageObject storageObject, out ulong position)
+    {
+        (ulong GapPosition, ulong LastPosition) skipped = default;
+        var result = this.skippedObjects?.Remove(storageObject, out skipped) == true;
+        position = skipped.LastPosition;
+        return result;
+    }
+
+    /// <summary>
+    /// Deletes the objects whose first file had not been written when the process ended. The parent still contains the data, since its records and snapshots refer to the object only after that file has been recorded as written.
+    /// </summary>
+    /// <param name="isIncomplete">Whether some records have been lost, so that a file may have been written. In this case, all objects are kept.</param>
+    private void CompleteMoves(bool isIncomplete)
+    {
+        List<StorageObject>? unfinishedObjects = default;
+        using (this.StorageObjectsLock.EnterScope())
+        {
+            foreach (var x in this.storageObjects)
+            {
+                if (!x.IsFirstFilePending)
+                {
+                    continue;
+                }
+                else if (isIncomplete)
+                {
+                    x.SetFirstFilePending(false);
+                }
+                else
+                {
+                    (unfinishedObjects ??= new()).Add(x);
+                }
+            }
+        }
+
+        if (unfinishedObjects is not null)
+        {
+            foreach (var x in unfinishedObjects)
+            {
+                x.DeleteUnfinishedMove();
+            }
+        }
     }
 
     internal bool TryGetReplayedPosition(StorageObject storageObject, out ulong position)
@@ -290,6 +402,12 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
             {
                 position = objectPosition;
             }
+
+            if (x.IsFirstFilePending)
+            {// The map does not contain this state, so it is recorded again after the starting position of the map. The record must be saved before the map.
+                x.AddStorageJournal();
+                this.ReportFile();
+            }
         }
 
         this.unsavedPosition = position;
@@ -297,11 +415,13 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
     }
 
     /// <summary>
-    /// Limits the recorded positions to the current position of a journal that has lost its latest records.<br/>
+    /// Limits the recorded positions to the end of a journal that has lost its latest records.<br/>
     /// Otherwise, records added after that position would be regarded as already reflected in the storage files.
     /// </summary>
-    /// <param name="journalPosition">The current journal position.</param>
-    internal void LimitJournalPosition(ulong journalPosition)
+    /// <param name="journalPosition">The end of the journal when the session started.</param>
+    /// <param name="journal">The journal.</param>
+    /// <param name="plane">The plane of the map.</param>
+    internal void LimitJournalPosition(ulong journalPosition, IJournal journal, uint plane)
     {
         if (this.unsavedPosition.CircularCompareTo(journalPosition) > 0)
         {
@@ -310,7 +430,7 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
 
         foreach (var x in this.storageObjects)
         {
-            x.LimitJournalPosition(journalPosition);
+            x.LimitJournalPosition(journalPosition, journal, plane);
         }
     }
 
@@ -320,6 +440,40 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
     /// <returns>The current journal position, or a fixed valid position if there is no journal.</returns>
     internal ulong GetJournalPosition()
         => this.Journal is { } journal ? journal.GetCurrentPosition() : Waypoint.ValidJournalPosition;
+
+    /// <summary>
+    /// Reports that a storage point has been added or deleted. Call it after the change has been recorded. The caller must hold the StorageControl lock.
+    /// </summary>
+    internal void ReportPoint()
+        => Volatile.Write(ref this.pointPosition, this.GetJournalPosition());
+
+    /// <summary>
+    /// Reports that a storage point refers to a new file. Call it after the change has been recorded. The caller must hold the StorageControl lock.
+    /// </summary>
+    internal void ReportFile()
+        => Volatile.Write(ref this.filePosition, this.GetJournalPosition());
+
+    /// <summary>
+    /// Saves the journal if it does not contain the latest points and files. Call it before a snapshot of the metadata, or of a crystal that uses the storage, is written.<br/>
+    /// Otherwise, after a crash, the snapshot would be newer than the data that is restored from the journal: points and files that are known to only one of them would remain in the storage forever.
+    /// </summary>
+    /// <param name="includesFiles">Whether the snapshot contains the files. A crystal only contains the identifiers of the points.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>A task that represents the operation. A failure is ignored, since the snapshot is more important.</returns>
+    internal ValueTask SaveJournal(bool includesFiles, CancellationToken cancellationToken)
+    {
+        if (this.Journal is SimpleJournal journal)
+        {
+            var savedPosition = journal.SavedPosition;
+            if (Volatile.Read(ref this.pointPosition).CircularCompareTo(savedPosition) > 0 ||
+                (includesFiles && Volatile.Read(ref this.filePosition).CircularCompareTo(savedPosition) > 0))
+            {
+                return journal.StoreBeforeSnapshot(cancellationToken);
+            }
+        }
+
+        return default;
+    }
 
     /// <summary>
     /// Gets a writer for a record of a storage object.
@@ -389,7 +543,7 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
     }
 
     /// <summary>
-    /// Gets the storage files of all points, including older versions.
+    /// Gets the storage files of all points, including older versions. Files of moved data that are being written are not included.
     /// </summary>
     /// <param name="files">The files to be searched for, or <see langword="null"/> to get all files.</param>
     /// <returns>The numbers of the files.</returns>
@@ -405,6 +559,11 @@ public sealed partial class StorageMap : IStructuralObject, IEquatableObject
         {
             foreach (var x in this.StorageObjects)
             {
+                if (x.IsFirstFilePending)
+                {// The object has no other file.
+                    continue;
+                }
+
                 Add(x.storageId0);
                 Add(x.storageId1);
                 Add(x.storageId2);

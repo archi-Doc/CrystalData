@@ -1,5 +1,6 @@
 // Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
+using System.Reflection;
 using CrystalData;
 using Tinyhand;
 using Xunit;
@@ -88,6 +89,60 @@ public class DynamicRecoveryTest
         await AssertPoints(crystal.Data, 1);
     }
 
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(false, 2)]
+    [InlineData(true, 1)]
+    [InlineData(true, 2)]
+    public async Task SnapshotsAheadOfTheJournalAreCorrected(bool isDynamic, int histories)
+    {// The process ended after the snapshots had been saved, but before the journal was saved. The new records do not begin at the positions of these snapshots.
+        const int Count = 5;
+        await using var scope = new RecoveryScope { HasStorage = false, NumberOfHistoryFiles = histories, };
+        CrystalControl control = default!;
+        ICrystal<RecoveryData>[] crystals = [];
+        await Start();
+        await control.Store(TestContext.Current.CancellationToken);
+        for (var i = 0; i < Count; i++)
+        {
+            crystals[i].Data.First = i + 1;
+            Assert.Equal(CrystalResult.Success, await crystals[i].StoreData(StoreMode.StoreOnly, TestContext.Current.CancellationToken));
+        }
+
+        await scope.Crash(false);
+        await Start();
+        for (var i = 0; i < Count; i++)
+        {
+            Assert.Equal((i + 1, 0), (crystals[i].Data.First, crystals[i].Data.Second));
+            crystals[i].Data.Second = i + 10;
+        }
+
+        Assert.Equal(CrystalResult.Success, await control.GetCrystal<RecoveryData2>().StoreData(StoreMode.StoreOnly, TestContext.Current.CancellationToken)); // It does not require the records of the others.
+        for (var n = 0; n < 2; n++)
+        {
+            await scope.Crash();
+            await Start();
+            Assert.Equal(Enumerable.Range(0, Count).Select(x => (x + 1, x + 10)), crystals.Select(x => (x.Data.First, x.Data.Second)));
+        }
+
+        async Task Start()
+        {
+            scope.Preparing = isDynamic ? null : Create;
+            control = await scope.Start(x => x.Add<RecoveryData2>(), false);
+            if (isDynamic)
+            {// The crystals are created after other data has been changed.
+                for (var i = 0; i < 10; i++)
+                {
+                    control.GetCrystal<RecoveryData2>().Data.Value += 1_000;
+                }
+
+                Create(control);
+            }
+        }
+
+        void Create(CrystalControl control)
+            => crystals = Enumerable.Range(0, Count).Select(x => control.CreateCrystal<RecoveryData>(scope.GetConfiguration<RecoveryData>($"Data{x}"))).ToArray();
+    }
+
     [Fact]
     public async Task ManyCrystalsAreRecoveredConcurrently()
     {
@@ -171,6 +226,190 @@ public class DynamicRecoveryTest
         await SetPoints(second.Data, 3);
         await AssertPoints(Create<RecoveryPoints>(scope, control, "First", scope.StorageDirectory).Data, 2);
         await AssertPoints(second.Data, 3);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChangesGivenUpByACleanShutdownDoNotReturn(bool hasStorage)
+    {
+        await using var scope = new RecoveryScope();
+        var storageDirectory = hasStorage ? scope.StorageDirectory : null;
+        var control = await scope.Start(x => { });
+        var crystal = Create<RecoveryPoints>(scope, control, "Data", storageDirectory);
+        crystal.Data.Value = 1;
+        await SetFirst(1);
+        using (var dataScope = await crystal.Data.PointB.TryLock())
+        {
+            Assert.True(dataScope.IsValid);
+            dataScope.Data.First = 1;
+        }
+
+        await control.Store(TestContext.Current.CancellationToken);
+        crystal.Data.Value = 2;
+        await SetFirst(2);
+        if (hasStorage)
+        {// The file listed in the metadata of the storage is replaced.
+            crystal.Data.PointB.Set(new() { First = 2, });
+            Assert.True(await crystal.Data.PointB.StoreData(StoreMode.StoreOnly));
+        }
+
+        await scope.Crash();
+
+        // The crystal is not loaded before the clean shutdown, so the changes in the journal are not applied.
+        await scope.Start(x => { });
+        await scope.Stop();
+        control = await scope.Start(x => { });
+        crystal = Create<RecoveryPoints>(scope, control, "Data", storageDirectory);
+        Assert.Equal((1, 1, hasStorage ? null : 1), (crystal.Data.Value, (await crystal.Data.PointA.TryGet())?.First, (await crystal.Data.PointB.TryGet())?.First)); // Pins the documented limit for PointB.
+        using (var dataScope = await crystal.Data.PointA.TryLock())
+        {
+            Assert.True(dataScope.IsValid);
+            dataScope.Data.Second = 3;
+        }
+
+        await scope.Crash();
+        control = await scope.Start(x => { });
+        crystal = Create<RecoveryPoints>(scope, control, "Data", storageDirectory);
+        var data = await crystal.Data.PointA.TryGet();
+        Assert.Equal((1, 1, hasStorage ? 3 : 0), (crystal.Data.Value, data?.First, data?.Second)); // Without a storage, the data of the point is not journaled.
+
+        async Task SetFirst(int value)
+        {
+            using var dataScope = await crystal.Data.PointA.TryLock();
+            Assert.True(dataScope.IsValid);
+            dataScope.Data.First = value;
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ChangesThatWereGivenUpAreNotAppliedToAnOlderVersion(bool isPoint, bool isCrashed)
+    {
+        await using var scope = new RecoveryScope { NumberOfHistoryFiles = 2, StorageHistoryFiles = 2, };
+        var control = await scope.Start(x => { });
+        await Change(x => x.First = 1);
+        await control.Store(TestContext.Current.CancellationToken);
+        await Change(x => x.Second = 2);
+        await scope.Crash();
+
+        // The crystal is not loaded before the clean shutdown, so the last change is given up.
+        await scope.Start(x => { });
+        await scope.Stop();
+        control = await scope.Start(x => { }, false);
+        var files = GetFiles();
+        await Change(x => x.First = 3);
+        await control.Store(TestContext.Current.CancellationToken);
+        var latest = Assert.Single(GetFiles().Except(files));
+        if (isCrashed)
+        {
+            await scope.Crash();
+        }
+        else
+        {
+            await scope.Stop();
+        }
+
+        File.Delete(latest);
+        for (var i = 0; i < 2; i++)
+        {
+            control = await scope.Start(x => { }, false);
+            await Change(x => Assert.Equal((3, 0), (x.First, x.Second)));
+            await scope.Crash();
+        }
+
+        async Task Change(Action<RecoveryData> action)
+        {
+            if (!isPoint)
+            {
+                action(control.CreateCrystal<RecoveryData>(scope.GetConfiguration<RecoveryData>("Data")).Data);
+                return;
+            }
+
+            using var dataScope = await control.CreateCrystal<RecoveryPoints>(scope.GetConfiguration<RecoveryPoints>("Data")).Data.PointA.TryLock();
+            Assert.True(dataScope.IsValid);
+            action(dataScope.Data);
+        }
+
+        string[] GetFiles()
+            => isPoint ? scope.GetStorageFiles() : scope.GetSnapshots(scope.DataDirectory, "Data");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChangesOfAnUnsavedPointAreGivenUp(bool isChanged)
+    {// The map contains the position of the unsaved change.
+        await using var scope = new RecoveryScope();
+        var control = await scope.Start(x => { });
+        var crystal = Create<RecoveryPoints>(scope, control, "Data", scope.StorageDirectory);
+        await Change(x => x.First = 1);
+        await control.Store(TestContext.Current.CancellationToken);
+        await Change(x => x.Second = 2);
+        Assert.Equal(CrystalResult.Success, await crystal.Storage.StoreData(StoreMode.StoreOnly, TestContext.Current.CancellationToken));
+        await scope.Crash();
+        await scope.Start(x => { });
+        await scope.Stop();
+        for (var i = 0; i < 3; i++)
+        {
+            control = await scope.Start(x => { }, false);
+            crystal = Create<RecoveryPoints>(scope, control, "Data", scope.StorageDirectory);
+            await Change(x => Assert.Equal((isChanged && i > 0 ? 3 : 1, 0), (x.First, x.Second)));
+            if (isChanged)
+            {
+                await Change(x => x.First = 3);
+            }
+
+            await scope.Crash();
+        }
+
+        async Task Change(Action<RecoveryData> action)
+        {
+            using var dataScope = await crystal.Data.PointA.TryLock();
+            Assert.True(dataScope.IsValid);
+            action(dataScope.Data);
+        }
+    }
+
+    [Fact]
+    public async Task SnapshotAheadOfTheJournalIsUsedAfterTheJournalHasAdvanced()
+    {
+        await using var scope = new RecoveryScope();
+        var control = await scope.Start(x => x.Add<LargeDocument>());
+        var crystal = Create<RecoveryPoints>(scope, control, "Data", scope.StorageDirectory);
+        await SetPoints(crystal.Data, 1);
+        await control.Store(TestContext.Current.CancellationToken);
+        for (var i = 2; i < 10; i++)
+        {
+            await SetPoints(crystal.Data, i);
+            if (i == 5)
+            {
+                await control.StoreJournal();
+            }
+        }
+
+        Assert.Equal(CrystalResult.Success, await crystal.StoreData(StoreMode.StoreOnly, TestContext.Current.CancellationToken));
+        var map = (IPersistable)crystal.Storage.GetType().GetField("mapCrystal", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(crystal.Storage)!;
+        Assert.Equal(CrystalResult.Success, await map.StoreData(StoreMode.StoreOnly, TestContext.Current.CancellationToken));
+        await scope.Crash(false); // The journal has lost the latest records.
+
+        control = await scope.Start(x => x.Add<LargeDocument>());
+        var document = control.GetCrystal<LargeDocument>();
+        for (var i = 0; i < 4; i++)
+        {// The journal has advanced beyond the snapshots before they are loaded. Their positions are in the middle of a record.
+            document.Data.Text = new('a', 5_000);
+        }
+
+        crystal = Create<RecoveryPoints>(scope, control, "Data", scope.StorageDirectory);
+        await AssertPoints(crystal.Data, 9);
+        Assert.False(File.Exists(Path.Combine(scope.StorageDirectory, "KeepUnlistedFiles.txt"))); // No record is regarded as lost.
+        await SetPoints(crystal.Data, 10);
+        await scope.Crash();
+        control = await scope.Start(x => x.Add<LargeDocument>());
+        await AssertPoints(Create<RecoveryPoints>(scope, control, "Data", scope.StorageDirectory).Data, 10);
     }
 
     private static ICrystal<TData> Create<TData>(RecoveryScope scope, CrystalControl control, string name, string? storageDirectory = null)

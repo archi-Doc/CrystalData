@@ -4,12 +4,13 @@ CrystalDataQueryDefault=
   NoSupplementFile="""Supplement file not found. Do you want to force a launch? (enter 'y' if this is the first launch)"""
   InconsistentJournal="Since the data position was ahead of the journal position, it has been corrected '{0}'"
   LoadError="""Failed to load file '{0}' ({1})
-Do you want to create a new data file?"""
+An older file is used instead, or new data if there is none. Do you want to continue?"""
   BackupAhead="""The backup file '{0}' is ahead of the main file.
 Do you want to load the backup file?"""
 
 CrystalFiler=
   BackupLoaded="The backup file '{0}' has been loaded."
+  Damaged="The file '{0}' is damaged, so it is not used ({1})."
 
 CrystalObject=
   RestoreSuccess="The latest data was lost but successfully restored from the journal."
@@ -21,15 +22,17 @@ Journal=
   ReadFailure="The journal file was read, but data recovery was unsuccessful."
   Unreadable="A journal file that is required to restore the latest data cannot be read: {0}"
   Lost="Journal files required to restore the latest data have been lost: {0}"
+  Discarded="The latest changes could not be restored, because one of them was too large for the journal, or has been lost: {0}"
+  TooLarge="A change is too large for the journal ({0} bytes, maximum: {1} bytes). The data is saved as a whole instead."
   NotSaved="The journal exceeds its capacity. Old journal files cannot be deleted, because they contain changes that have not been saved: {0}"
   NotLoaded="The journal exceeds its capacity. Old journal files cannot be deleted, because they contain changes of crystals that have not been loaded since the unclean shutdown."
 
 LocalFiler=
-  FailedToAccess="Failed to access files in directory '{0}'"
+  FailedToAccess="Failed to access files in directory '{0}' ({1})"
 
 S3Filer=
-  NoAccessKey="No access key for bucket '{0}'"
-  FailedToAccess="Failed to access files in bucket '{0}/{1}'"
+  NoAccessKey="No access key for bucket '{0}' ({1})"
+  FailedToAccess="Failed to access files in bucket '{0}' ({1})"
 
 TestJournal=
   LoadingFailure="Could not load: {0}"

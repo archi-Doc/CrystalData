@@ -97,7 +97,7 @@ public sealed partial record CrystalConfiguration
     /// <summary>
     /// Gets the time between the automatic saves of the crystal. The default is 1 hour, and the minimum is 5 seconds.
     /// </summary>
-    /// <remarks>Changes of structural data are saved earlier, after <see cref="CrystalOptions.SaveDelay"/>. The file is only written if the data has changed.</remarks>
+    /// <remarks>Changes of structural data are saved earlier, after <see cref="CrystalOptions.SaveDelay"/>. The file is only written if the data has changed. The storage points in memory are also saved at this interval, because some changes are not detected.</remarks>
     public TimeSpan SaveInterval { get; init; }
 
     /// <summary>
@@ -107,7 +107,7 @@ public sealed partial record CrystalConfiguration
     /// <b>1 or more</b>: each save writes a new file, named <c>Name.&lt;waypoint&gt;.extension</c>, and then deletes the oldest files.
     /// The waypoint contains a journal position and the hash of the data. If a snapshot is damaged, an older one is loaded.<br/>
     /// <b>0</b>: each save overwrites one file, named <c>Name.extension</c>. The hash is not checked, and the journal is not used.<br/>
-    /// The number can be changed later, because existing files of both kinds are loaded.
+    /// The number can be changed later, because existing files of both kinds are loaded. The files of the previous kind are deleted after the next save.
     /// </remarks>
     [Key("NumberOfFileHistories")]
     public int NumberOfHistoryFiles { get; init; } = 1;
@@ -126,8 +126,8 @@ public sealed partial record CrystalConfiguration
     /// Gets the file for the second copy of the data, or <see langword="null"/> to use <see cref="CrystalOptions.DefaultBackupDirectory"/>.
     /// </summary>
     /// <remarks>
-    /// The backup is written with each save, and has the same number of history files.
-    /// It is loaded if the main file is missing, damaged, or older. The rules for the path are the same as for <see cref="FileConfiguration"/>.
+    /// The backup is written with each save, and has the same number of history files. A new or empty location receives the data with the next save, even if it has not changed.
+    /// It is loaded if the main file is missing, damaged, or older. Without history files, an older main file is not detected. The rules for the path are the same as for <see cref="FileConfiguration"/>.
     /// </remarks>
     public FileConfiguration? BackupFileConfiguration { get; init; }
 
@@ -136,6 +136,7 @@ public sealed partial record CrystalConfiguration
     /// </summary>
     /// <remarks>
     /// Without a storage, the data of a <see cref="StoragePoint{TData}"/> member is saved in the file of the crystal, but the data of a class derived from <see cref="StoragePoint{TData}"/> is <b>not saved</b>.<br/>
+    /// The data in the file of the crystal is saved after <see cref="CrystalOptions.SaveDelay"/>, and its changes are not recorded in the journal.<br/>
     /// If a storage is added later, the data in the file of the crystal is moved to it.<br/>
     /// Several crystals can use the same directory. Use equal settings in all of them.
     /// </remarks>
@@ -146,7 +147,7 @@ public sealed partial record CrystalConfiguration
     /// The default is <see langword="false"/>: new data with default values is created.
     /// </summary>
     /// <remarks>
-    /// This only has an effect with <c>PrepareAndLoad(useQuery: true)</c>. If the query returns <see cref="AbortOrContinue.Abort"/>, loading fails, and no new data is saved.<br/>
+    /// This only has an effect with <c>PrepareAndLoad(useQuery: true)</c>. If the query returns <see cref="AbortOrContinue.Abort"/>, loading fails, and no new data is saved. Do not access the data afterwards, because <see cref="ICrystal.Data"/> loads it without a query.<br/>
     /// The supplement file records which data was saved, by the name of the type and the file. It contains the last 100 entries.
     /// </remarks>
     public bool RequiredForLoading { get; init; } = false;

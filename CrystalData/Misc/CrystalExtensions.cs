@@ -1,9 +1,7 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using System.Runtime.CompilerServices;
 using CrystalData;
 using Microsoft.Extensions.DependencyInjection;
-using Tinyhand.IO;
 
 /// <summary>
 /// Contains extension methods for the DI container and for <see cref="CrystalResult"/>. No <c>using</c> directive is needed.
@@ -51,26 +49,6 @@ public static class CrystalExtensions
         where TData : class, ITinyhandSerializable<TData>, ITinyhandReconstructable<TData>
     {
         return ((ICrystal<TData>)provider.GetRequiredService(typeof(ICrystal<TData>))).Data;
-    }
-
-    /// <summary>
-    /// Gets a writer to add a record to the journal. It is used by generated code and by implementations of custom journal records.
-    /// </summary>
-    /// <param name="obj">The structural object that has changed.</param>
-    /// <param name="writer">When this method returns <see langword="true"/>, the writer. Pass it to <c>AddJournalAndDispose()</c> of the root.</param>
-    /// <returns><see langword="true"/> if the object belongs to a crystal with a journal; otherwise, <see langword="false"/>.</returns>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool TryGetJournalWriter(this IStructuralObject obj, out TinyhandWriter writer)
-    {
-        if (obj.StructuralRoot is not null)
-        {
-            return obj.StructuralRoot.TryGetJournalWriter(JournalType.Record, out writer);
-        }
-        else
-        {
-            writer = default;
-            return false;
-        }
     }
 
     /// <summary>

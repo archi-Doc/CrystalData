@@ -9,7 +9,7 @@ namespace CrystalData;
 /// <see cref="SimpleStorageConfiguration"/>: a directory with one file for each storage point.<br/>
 /// <see cref="GlobalStorageConfiguration"/>: the storage in <see cref="CrystalOptions.GlobalStorage"/>.<br/>
 /// <see cref="EmptyStorageConfiguration"/>: no storage.<br/>
-/// Configurations with the same <see cref="DirectoryConfiguration"/> share one storage, so the other settings must be equal, too.
+/// Configurations of the same directory share one storage, even if its path is written differently (e.g. relative and absolute), so the other settings must be equal, too.
 /// </remarks>
 [TinyhandUnion("EmptyStorage", typeof(EmptyStorageConfiguration))]
 [TinyhandUnion("SimpleStorage", typeof(SimpleStorageConfiguration))]
@@ -88,7 +88,7 @@ public abstract partial record StorageConfiguration
     /// <summary>
     /// Gets the number of versions to keep of each storage point: 1 (default) to 3.
     /// </summary>
-    /// <remarks>With older versions, a damaged file can be rebuilt as long as the journal contains all changes since then.</remarks>
+    /// <remarks>With older versions, a damaged file can be rebuilt as long as the journal contains all changes since then. With only one version, a storage point can lose its data if the journal file with the location of its new file is damaged after a crash.</remarks>
     [MemberNameAsKey]
     public int NumberOfHistoryFiles { get; init; } = 1;
 }

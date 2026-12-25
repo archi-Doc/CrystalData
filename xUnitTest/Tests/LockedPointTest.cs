@@ -6,6 +6,7 @@ using CrystalData;
 using Tinyhand;
 using ValueLink;
 using Xunit;
+using static xUnitTest.TestHelper;
 
 namespace xUnitTest.CrystalDataTest;
 
@@ -153,7 +154,8 @@ public class LockedPointTest
         {
             Assert.True(dataScope.IsValid);
             dataScope.Data[0] = 10;
-            data.Value = 1; // The crystal is saved while the point is locked.
+            SaveQueueTest.SetSaveInterval(control.GetCrystal<LockedPointData>(), 0);
+            data.Value = 1; // The crystal is saved with its storage points while the point is locked.
             var snapshots = scope.GetSnapshots(scope.DataDirectory, nameof(LockedPointData));
             var stopwatch = Stopwatch.StartNew();
             while (scope.GetSnapshots(scope.DataDirectory, nameof(LockedPointData)).SequenceEqual(snapshots))
@@ -163,6 +165,16 @@ public class LockedPointTest
             }
 
             Assert.False(IsSaved(control, data.Point));
+
+            // The next save of the crystal with its storage points is not necessary.
+            var time = control.SystemTimeInSeconds;
+            SaveQueueTest.SetSaveInterval(control.GetCrystal<LockedPointData>(), 1_000);
+            while (control.SystemTimeInSeconds == time)
+            {
+                await Task.Delay(20, TestContext.Current.CancellationToken);
+            }
+
+            SaveQueueTest.SetSaveInterval(control.GetCrystal<LockedPointData>(), 1_000);
         }
 
         await WaitUntilSaved(control, data.Point);
@@ -410,13 +422,6 @@ public class LockedPointTest
         Assert.False(task.IsCompleted);
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task.WaitAsync(Timeout, TestContext.Current.CancellationToken));
-    }
-
-    private static async Task SetValue(StoragePoint<RecoveryData> point, int value)
-    {
-        using var dataScope = await point.TryLock();
-        Assert.True(dataScope.IsValid);
-        dataScope.Data.First = value;
     }
 
     private static async Task SetPoint(StoragePoint<RandomNode> point, int value)

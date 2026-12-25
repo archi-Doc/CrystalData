@@ -1,7 +1,6 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
 using System.Diagnostics.CodeAnalysis;
-using Arc;
 using CrystalData.Internal;
 
 namespace CrystalData;
@@ -12,7 +11,9 @@ namespace CrystalData;
 /// </summary>
 /// <remarks>
 /// The data is recorded in the journal or written to a file as soon as it is moved, see <see cref="StorageObject.RecordInlineData(bool)"/>.<br/>
-/// A crystal is saved after <see cref="Save(int, CancellationToken)"/>. A storage file and the journal, which can also refer to the data, are saved after the files have been written.
+/// A crystal is saved after <see cref="Save(int, CancellationToken)"/>, and a storage file that can refer to the data after <see cref="WaitForFiles(int, CancellationToken)"/>.<br/>
+/// The journal does not wait for the files. The new location of the data is recorded for the parent after the file has been written, see <see cref="StorageObject.RecordPointId(IStructuralObject)"/>,
+/// and an object whose file was not written is deleted after a crash. Only if a parent with such an object is recorded itself, the journal is saved later, see <see cref="StorageControl.HoldJournal(StorageObject)"/>.
 /// </remarks>
 internal sealed class StorageMigration
 {
@@ -23,27 +24,43 @@ internal sealed class StorageMigration
     /// </summary>
     /// <param name="storageId">The location of the file.</param>
     /// <param name="data">The serialized data.</param>
-    internal sealed class MovedFile(StorageId storageId, BytePool.RentedReadOnlyMemory data)
+    /// <param name="numberOfFailures">The value of <see cref="NumberOfFailures"/> before the serialization, or <see langword="null"/> if the data does not depend on other files.</param>
+    internal sealed class MovedFile(StorageId storageId, BytePool.RentedReadOnlyMemory data, int? numberOfFailures)
     {
         public StorageId StorageId { get; } = storageId;
 
         public BytePool.RentedReadOnlyMemory Data { get; } = data;
 
+        public int? NumberOfFailures { get; } = numberOfFailures;
+
         public StorageObject? StorageObject { get; set; }
+
+        public bool? IsWritten { get; set; } // Lock:StorageControl Null until the operation has ended.
+
+        public TaskCompletionSource? Completion { get; set; } // Lock:StorageControl Null unless the file is waited for.
     }
 
     #region FieldAndProperty
 
     /// <summary>
-    /// Gets the number of times that the data of an object could not be written. The object then depends on its parent again, and the data is written again when the parent is serialized.<br/>
+    /// Gets the number of times that the data of some objects could not be written. The objects then depend on their parents again, and the data is written again when the parent is serialized.<br/>
     /// Obtain it before a parent is serialized, and pass it to <see cref="WaitForFiles(int, CancellationToken)"/> or <see cref="Save(int, CancellationToken)"/>.
     /// </summary>
     public int NumberOfFailures => Volatile.Read(ref this.numberOfFailures);
 
+    /// <summary>
+    /// Gets the number of files that have been added. If it changes while data is being serialized, the data can contain points whose files are being written.
+    /// </summary>
+    public int NumberOfFiles => Volatile.Read(ref this.numberOfFiles);
+
     private readonly StorageMap storageMap;
     private readonly Queue<MovedFile> filesToWrite = new(); // Lock:StorageControl
+    private readonly Queue<MovedFile> unfinishedFiles = new(); // Lock:StorageControl The files are completed in this order, since the data in a file can refer to objects whose files were added before.
+    private MovedFile? lastFile; // Lock:StorageControl The last file in unfinishedFiles.
+    private bool isCompleting; // Lock:StorageControl Whether a thread is processing unfinishedFiles.
+    private bool hasDependentFiles; // Lock:StorageControl Whether files that depend on other files have been added since the last failure.
     private int numberOfWriters; // Lock:StorageControl
-    private TaskCompletionSource? writing; // Lock:StorageControl It ends when all files have been written or have failed (null if there are none).
+    private int numberOfFiles; // Lock:StorageControl (write)
     private int numberOfFailures; // Lock:StorageControl (write)
     private long numberOfMoves; // Lock:StorageControl The number of objects whose data has become restorable without the parent.
     private long numberOfSavedMoves; // Lock:StorageControl The number of moves that are included in the saved journal, or in the saved metadata if there is no journal.
@@ -66,8 +83,9 @@ internal sealed class StorageMigration
     /// </summary>
     /// <param name="data">The serialized data, or empty if it could not be serialized, e.g. because it is being changed.</param>
     /// <param name="journalPosition">The journal position before the serialization.</param>
+    /// <param name="numberOfFailures">The value of <see cref="NumberOfFailures"/> before the serialization if the data can contain other points, whose data must be written before the data refers to them.</param>
     /// <returns>The file, or <see langword="null"/> after a failure.</returns>
-    public MovedFile? CreateFile(BytePool.RentedMemory data, ulong journalPosition)
+    public MovedFile? CreateFile(BytePool.RentedMemory data, ulong journalPosition, int? numberOfFailures = default)
     {
         var fileId = data.IsEmpty ? 0 : this.storageMap.Storage.ReserveFile(data.Memory.Length);
         if (fileId == 0)
@@ -81,7 +99,7 @@ internal sealed class StorageMigration
         }
 
         // The rented memory can be much larger than the data, and many files can wait.
-        return new(new(journalPosition, fileId, FarmHash.Hash64(data.Span)), BytePool.RentedReadOnlyMemory.CreateFrom(data.Span.ToArray()));
+        return new(new(journalPosition, fileId, FarmHash.Hash64(data.Span)), BytePool.RentedReadOnlyMemory.CreateFrom(data.Span.ToArray()), numberOfFailures);
     }
 
     /// <summary>
@@ -93,7 +111,10 @@ internal sealed class StorageMigration
     {
         file.StorageObject = storageObject;
         this.filesToWrite.Enqueue(file);
-        this.writing ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+        this.unfinishedFiles.Enqueue(file);
+        this.lastFile = file;
+        this.hasDependentFiles |= file.NumberOfFailures is not null;
+        Volatile.Write(ref this.numberOfFiles, this.numberOfFiles + 1);
         if (this.numberOfWriters < MaxConcurrentWrites)
         {
             this.numberOfWriters++;
@@ -132,12 +153,16 @@ internal sealed class StorageMigration
     }
 
     /// <summary>
-    /// Waits until the files of the moved data have been written, regardless of the results.
+    /// Gets a task that ends when all files that have been added until now have been written, or have failed.
     /// </summary>
-    /// <param name="timeout">The maximum time to wait.</param>
-    /// <returns>A task that represents the operation.</returns>
-    public Task WaitForFiles(TimeSpan timeout)
-        => this.GetTask()?.WaitAsync(timeout) ?? Task.CompletedTask;
+    /// <returns>The task, or <see langword="null"/> if there are no such files.</returns>
+    public Task? GetTask()
+    {
+        using (this.lockObject.EnterScope())
+        {
+            return this.lastFile is { } file ? (file.Completion ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task : default;
+        }
+    }
 
     /// <summary>
     /// Makes sure that the moved data can be restored without the previous snapshot of its crystal.
@@ -165,6 +190,7 @@ internal sealed class StorageMigration
         var journal = this.storageMap.Journal;
         if (journal is null || this.storageMap.CrystalObject is not { } crystalObject || !await crystalObject.WaitForFirstSnapshot().ConfigureAwait(false))
         {// The files are found with the metadata. The records in the journal can only be applied to a snapshot of the metadata.
+            StoreContext.Current = default; // If the metadata is being saved by another thread, wait for it: users cannot lock it.
             result = await this.storageMap.Storage.StoreData(StoreMode.StoreOnly, cancellationToken).ConfigureAwait(false);
         }
 
@@ -182,14 +208,6 @@ internal sealed class StorageMigration
         }
 
         return result;
-    }
-
-    private Task? GetTask()
-    {
-        using (this.lockObject.EnterScope())
-        {
-            return this.writing?.Task;
-        }
     }
 
     private async Task WriteFiles()
@@ -211,10 +229,7 @@ internal sealed class StorageMigration
                 this.storageMap.StorageControl.Logger?.GetWriter(LogLevel.Error)?.Write(ex.Message);
             }
 
-            if (!isWritten)
-            {
-                this.RemoveFile(file);
-            }
+            this.CompleteFiles(file, isWritten);
         }
     }
 
@@ -228,39 +243,122 @@ internal sealed class StorageMigration
             }
 
             this.numberOfWriters--;
-            if (this.numberOfWriters == 0)
-            {
-                this.writing?.SetResult();
-                this.writing = default;
-            }
-
             return false;
         }
     }
 
     /// <summary>
-    /// Makes an object depend on its parent again, because its file could not be written.
+    /// Completes the files that have been written, and that do not follow an unfinished file.
     /// </summary>
-    private void RemoveFile(MovedFile file)
+    /// <param name="writtenFile">The file whose operation has ended.</param>
+    /// <param name="isWritten">Whether the file has been written.</param>
+    private void CompleteFiles(MovedFile writtenFile, bool isWritten)
     {
-        var storageControl = this.storageMap.StorageControl;
-        var storageObject = file.StorageObject!;
         using (this.lockObject.EnterScope())
         {
-            if (storageObject.storageId0.FileId != file.StorageId.FileId)
-            {// Deleted, or saved again.
+            writtenFile.IsWritten = isWritten;
+            if (this.isCompleting)
+            {// Another thread continues with this file.
                 return;
             }
 
-            storageObject.RemoveLatestStorage();
-            if (!storageObject.storageId0.IsValid)
+            this.isCompleting = true;
+        }
+
+        while (true)
+        {
+            MovedFile? file;
+            IStructuralObject? storagePoint = default;
+            List<MovedFile>? failedFiles = default;
+            using (this.lockObject.EnterScope())
             {
-                storageObject.SetRestorable(false);
-                this.numberOfFailures++;
+                if (!this.unfinishedFiles.TryPeek(out file) || file.IsWritten is null)
+                {
+                    this.isCompleting = false;
+                    return;
+                }
+
+                this.unfinishedFiles.Dequeue();
+                if (this.lastFile == file)
+                {
+                    this.lastFile = default;
+                }
+
+                if (file.StorageObject!.storageId0.FileId != file.StorageId.FileId)
+                {// Deleted, or saved again.
+                }
+                else if (file.IsWritten == true && (file.NumberOfFailures is null || file.NumberOfFailures == this.numberOfFailures))
+                {
+                    storagePoint = this.CompleteFile(file.StorageObject);
+                }
+                else
+                {
+                    failedFiles = this.RemoveFiles(file);
+                }
+            }
+
+            try
+            {
+                if (failedFiles is not null)
+                {
+                    foreach (var x in failedFiles)
+                    {
+                        this.storageMap.Storage.DeleteObsoleteFile(x.StorageId.FileId);
+                        this.storageMap.StorageControl.AddToSaveQueue(x.StorageObject!, true);
+                    }
+                }
+                else if (storagePoint is not null)
+                {
+                    file.StorageObject.RecordPointId(storagePoint);
+                }
+            }
+            catch (Exception ex)
+            {// Continue, since the other files are waited for.
+                this.storageMap.StorageControl.Logger?.GetWriter(LogLevel.Error)?.Write(ex.Message);
+            }
+
+            file.Completion?.SetResult(); // It is not created any more, since the file has been removed.
+        }
+    }
+
+    /// <summary>
+    /// Makes an object independent of its parent, because its file has been written.
+    /// </summary>
+    /// <returns>The storage point whose identifier must be recorded, or <see langword="null"/>.</returns>
+    private IStructuralObject? CompleteFile(StorageObject storageObject)
+    {// Lock:StorageControl
+        storageObject.SetFirstFilePending(false);
+        storageObject.AddStorageJournal();
+        return this.storageMap.StorageControl.CompleteMoveInternal(storageObject);
+    }
+
+    /// <summary>
+    /// Makes an object depend on its parent again, because its file could not be written. The unfinished files that can refer to this object are discarded at the same time: if this was done one after another, each of them would be another failure for the files that are added in the meantime.
+    /// </summary>
+    /// <returns>The files that are not necessary any more. Their objects must be saved again.</returns>
+    private List<MovedFile> RemoveFiles(MovedFile failedFile)
+    {// Lock:StorageControl
+        List<MovedFile> files = [failedFile,];
+        if (this.hasDependentFiles)
+        {
+            this.hasDependentFiles = false;
+            foreach (var x in this.unfinishedFiles)
+            {
+                if (x.NumberOfFailures is not null && x.StorageObject!.storageId0.FileId == x.StorageId.FileId)
+                {
+                    files.Add(x);
+                }
             }
         }
 
-        this.storageMap.Storage.DeleteObsoleteFile(file.StorageId.FileId);
-        storageControl.AddToSaveQueue(storageObject, true);
+        foreach (var x in files)
+        {
+            x.StorageObject!.SetFirstFilePending(false);
+            x.StorageObject.RemoveLatestStorage(); // The object has no other file.
+            x.StorageObject.SetRestorable(false);
+        }
+
+        this.numberOfFailures++;
+        return files;
     }
 }

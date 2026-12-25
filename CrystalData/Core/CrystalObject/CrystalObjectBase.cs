@@ -87,6 +87,23 @@ internal abstract partial class CrystalObjectBase
     /// <returns><see langword="true"/> if there is a snapshot; <see langword="false"/> if it could not be written.</returns>
     public abstract Task<bool> WaitForFirstSnapshot();
 
+    /// <summary>
+    /// Adds the crystal to the list again if it was removed when it was deleted. Otherwise, new data is not saved by the control.
+    /// </summary>
+    protected void AddToList()
+    {
+        if (this.Goshujin is { } goshujin)
+        {
+            using (goshujin.LockObject.EnterScope())
+            {
+                if (!this.ListLink.IsLinked)
+                {
+                    goshujin.ListChain.AddLast(this);
+                }
+            }
+        }
+    }
+
     [Link(Unique = true, Type = ChainType.Unordered, AutoLink = false, GenerateValue = true)]
     public uint Plane { get; set; }
 

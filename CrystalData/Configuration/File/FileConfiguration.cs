@@ -37,38 +37,12 @@ public abstract partial record FileConfiguration : PathConfiguration, IEquatable
     /// <summary>
     /// Gets the directory part of the path, or an empty string if there is none.
     /// </summary>
-    public string DirectoryName
-    {
-        get
-        {
-            try
-            {
-                return System.IO.Path.GetDirectoryName(this.Path) ?? string.Empty;
-            }
-            catch
-            {
-                return string.Empty;
-            }
-        }
-    }
+    public string DirectoryName => System.IO.Path.GetDirectoryName(this.Path) ?? string.Empty;
 
     /// <summary>
     /// Gets the file name part of the path, or an empty string if the path ends with a separator.
     /// </summary>
-    public string FileName
-    {
-        get
-        {
-            try
-            {
-                return System.IO.Path.GetFileName(this.Path) ?? string.Empty;
-            }
-            catch
-            {
-                return string.Empty;
-            }
-        }
-    }
+    public string FileName => System.IO.Path.GetFileName(this.Path) ?? string.Empty;
 
     /// <inheritdoc/>
     public override PathKind Kind => PathKind.File;

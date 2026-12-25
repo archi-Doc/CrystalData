@@ -96,11 +96,11 @@ public class JournalTest
         {
         }
 
-        await c.StoreData(StoreMode.ForceRelease);
+        await TestHelper.Release(c);
         await c.CrystalControl.StoreJournal();
 
         // g2: empty
-        await c.PrepareAndLoad(false);
+        await TestHelper.Load(c);
         var g2 = c.Data;
         g2.ObjectEquals(g1).IsTrue();
 
@@ -111,11 +111,11 @@ public class JournalTest
             g2.Add(new(0, "Zero", 0));
         }
 
-        await c.StoreData(StoreMode.ForceRelease);
+        await TestHelper.Release(c);
         await c.CrystalControl.StoreJournal();
 
         // g3: Zero
-        await c.PrepareAndLoad(false);
+        await TestHelper.Load(c);
         var g3 = c.Data;
         g3.ObjectEquals(g2).IsTrue();
 
@@ -129,13 +129,13 @@ public class JournalTest
             d.Age.Is(0d);
         }
 
-        await c.StoreData(StoreMode.ForceRelease);
+        await TestHelper.Release(c);
         await c.CrystalControl.StoreJournal();
         var result = await c.CrystalControl.TestAllJournals();
         result.IsTrue();
 
         // g4: 1, 2, 3, 4
-        await c.PrepareAndLoad(false);
+        await TestHelper.Load(c);
         var g4 = c.Data;
         g4.ObjectEquals(g3).IsTrue();
         using (g4.LockObject.EnterScope())
@@ -152,13 +152,13 @@ public class JournalTest
             d.Id = 100;
         }
 
-        await c.StoreData(StoreMode.ForceRelease);
+        await TestHelper.Release(c);
         await c.CrystalControl.StoreJournal();
         result = await c.CrystalControl.TestAllJournals();
         result.IsTrue();
 
         // g5
-        await c.PrepareAndLoad(false);
+        await TestHelper.Load(c);
         var g5 = c.Data;
         g5.ObjectEquals(g4).IsTrue();
         using (g5.LockObject.EnterScope())
@@ -171,7 +171,7 @@ public class JournalTest
             d.Name = "100";
         }
 
-        await c.StoreData(StoreMode.ForceRelease);
+        await TestHelper.Release(c);
         await c.CrystalControl.StoreJournal();
         result = await c.CrystalControl.TestAllJournals();
         result.IsTrue();
@@ -188,22 +188,22 @@ public class JournalTest
         {
         }
 
-        await c.StoreData(StoreMode.ForceRelease);
+        await TestHelper.Release(c);
         await c.CrystalControl.StoreJournal();
 
         // g2: empty
-        await c.PrepareAndLoad(false);
+        await TestHelper.Load(c);
         var g2 = c.Data;
         g2.ObjectEquals(g1).IsTrue();
 
         g2.Count.Is(0);
         g2.Add(new(0, "Zero", 0));
 
-        await c.StoreData(StoreMode.ForceRelease);
+        await TestHelper.Release(c);
         await c.CrystalControl.StoreJournal();
 
         // g3: Zero
-        await c.PrepareAndLoad(false);
+        await TestHelper.Load(c);
         var g3 = c.Data;
         g3.ObjectEquals(g2).IsTrue();
         {
@@ -215,13 +215,13 @@ public class JournalTest
             d.Age.Is(0d);
         }
 
-        await c.StoreData(StoreMode.ForceRelease);
+        await TestHelper.Release(c);
         await c.CrystalControl.StoreJournal();
         var result = await c.CrystalControl.TestAllJournals();
         result.IsTrue();
 
         // g4: 1, 2, 3, 4
-        await c.PrepareAndLoad(false);
+        await TestHelper.Load(c);
         var g4 = c.Data;
         g4.ObjectEquals(g3).IsTrue();
         {
@@ -243,13 +243,13 @@ public class JournalTest
             }
         }
 
-        await c.StoreData(StoreMode.ForceRelease);
+        await TestHelper.Release(c);
         await c.CrystalControl.StoreJournal();
         result = await c.CrystalControl.TestAllJournals();
         result.IsTrue();
 
         // g5
-        await c.PrepareAndLoad(false);
+        await TestHelper.Load(c);
         var g5 = c.Data;
         g5.ObjectEquals(g4).IsTrue();
         {
@@ -266,7 +266,7 @@ public class JournalTest
             }
         }
 
-        await c.StoreData(StoreMode.ForceRelease);
+        await TestHelper.Release(c);
         await c.CrystalControl.StoreJournal();
         result = await c.CrystalControl.TestAllJournals();
         result.IsTrue();

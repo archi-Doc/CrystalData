@@ -51,6 +51,7 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
     private Lock lockObject = new();
     private long storageUsage; // syncObject
     private Dictionary<uint, int> fileToSize = new(); // syncObject
+    private HashSet<uint> pendingFiles = new(); // syncObject: Included in fileToSize, but not saved or recorded yet.
 
     #endregion
 
@@ -67,12 +68,23 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
             // writer.WriteArrayHeader(2);
 
             // 1st item
-            writer.Write(value.storageUsage);
+            var storageUsage = value.storageUsage;
+            foreach (var x in value.pendingFiles)
+            {
+                storageUsage -= value.fileToSize[x];
+            }
+
+            writer.Write(storageUsage);
 
             // 2nd item
-            writer.WriteMapHeader(value.fileToSize.Count);
+            writer.WriteMapHeader(value.fileToSize.Count - value.pendingFiles.Count);
             foreach (var x in value.fileToSize)
             {
+                if (value.pendingFiles.Contains(x.Key))
+                {
+                    continue;
+                }
+
                 writer.Write(x.Key);
                 writer.Write(x.Value);
             }
@@ -139,7 +151,7 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
                 return false;
             }
 
-            if (((IStructuralObject)this).TryGetJournalWriter(out var root, out var writer, false))
+            if (!this.pendingFiles.Remove(file) && ((IStructuralObject)this).TryGetJournalWriter(out var root, out var writer, false))
             {
                 writer.Write(JournalRecordType.DeleteItem);
                 writer.Write(file);
@@ -204,19 +216,15 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
 
                 this.fileToSize[file] = dataSize;
 
-                if (sizeDiff != 0 && ((IStructuralObject)this).TryGetJournalWriter(out var root, out var writer, false))
+                if (sizeDiff != 0)
                 {
-                    writer.Write(JournalRecordType.AddItem);
-                    writer.Write(file);
-                    writer.Write(dataSize);
-                    writer.Write(sizeDiff);
-                    root.AddJournalAndDispose(ref writer);
+                    this.AddItemJournal(file, dataSize, sizeDiff);
                 }
             }
             else
             {// Not found
                 file = this.CreateFileInternal(dataSize);
-                this.storageUsage += dataSize;
+                this.AddItemJournal(file, dataSize, dataSize);
             }
         }
     }
@@ -233,7 +241,7 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
         using (this.lockObject.EnterScope())
         {
             var file = this.CreateFileInternal(size);
-            this.storageUsage += size;
+            this.AddItemJournal(file, size, size);
             return file;
         }
     }
@@ -307,6 +315,50 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
         return false;
     }
 
+    /// <summary>
+    /// Adds a new file that is not saved or recorded before <see cref="Commit(uint)"/> is called. If the process ends earlier, the file is not listed, so it is deleted after the next start.
+    /// </summary>
+    /// <param name="size">The size of the file.</param>
+    /// <returns>The file number.</returns>
+    internal uint AddPendingFile(int size)
+    {
+        using (this.lockObject.EnterScope())
+        {
+            var file = this.CreateFileInternal(size);
+            this.pendingFiles.Add(file);
+            return file;
+        }
+    }
+
+    /// <summary>
+    /// Records a file that was added by <see cref="AddPendingFile(int)"/>, and is now used by a storage point. It has no effect on other files.
+    /// </summary>
+    /// <param name="file">The file number.</param>
+    internal void Commit(uint file)
+    {
+        using (this.lockObject.EnterScope())
+        {
+            if (this.pendingFiles.Remove(file))
+            {
+                var size = this.fileToSize[file];
+                this.AddItemJournal(file, size, size);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Removes all files from the list, because the directory has been deleted. This is not recorded in the journal, so a new snapshot is necessary.
+    /// </summary>
+    internal void Clear()
+    {
+        using (this.lockObject.EnterScope())
+        {
+            this.pendingFiles.Clear();
+            this.fileToSize.Clear();
+            this.storageUsage = 0;
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private uint CreateFileInternal(int size)
     {// this.syncObject
@@ -315,17 +367,21 @@ public partial class SimpleStorageData : ITinyhandSerializable<SimpleStorageData
             var file = RandomVault.Default.NextUInt32();
             if (file != 0 && this.fileToSize.TryAdd(file, size))
             {
-                if (((IStructuralObject)this).TryGetJournalWriter(out var root, out var writer, false))
-                {
-                    writer.Write(JournalRecordType.AddItem);
-                    writer.Write(file);
-                    writer.Write(size);
-                    writer.Write(size);
-                    root.AddJournalAndDispose(ref writer);
-                }
-
+                this.storageUsage += size;
                 return file;
             }
+        }
+    }
+
+    private void AddItemJournal(uint file, int size, int sizeDiff)
+    {// this.syncObject
+        if (((IStructuralObject)this).TryGetJournalWriter(out var root, out var writer, false))
+        {
+            writer.Write(JournalRecordType.AddItem);
+            writer.Write(file);
+            writer.Write(size);
+            writer.Write(sizeDiff);
+            root.AddJournalAndDispose(ref writer);
         }
     }
 

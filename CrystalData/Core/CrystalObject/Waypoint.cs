@@ -254,6 +254,17 @@ public readonly partial struct Waypoint : IEquatable<Waypoint>, IComparable<Wayp
     public override int GetHashCode()
         => HashCode.Combine(this.JournalPosition, this.Plane, this.Hash);
 
+    /// <summary>
+    /// Writes the text form, see <see cref="ToBase32"/>.
+    /// </summary>
+    /// <param name="destination">The memory that receives the text, with at least <see cref="LengthInBase32"/> characters.</param>
+    internal void WriteBase32(Span<char> destination)
+    {
+        Span<byte> span = stackalloc byte[Length];
+        this.WriteSpan(span);
+        Base32Sort.Default.FromBytesToSpan(span, destination, out _);
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteSpan(Span<byte> span)
     {// The journal position is big-endian so that encoded names sort by position.

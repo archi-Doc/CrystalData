@@ -86,7 +86,7 @@ public class StoragePointTest2
             }
         }
 
-        await crystal.StoreData(StoreMode.ForceRelease);
+        await TestHelper.Release(crystal);
         await crystal.CrystalControl.StoreJournal();
         await this.CheckData(crystal.Data);
 

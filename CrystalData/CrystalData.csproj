@@ -23,7 +23,7 @@
     <PackageReference Include="Arc.Unit" Version="0.53.0" />
     <PackageReference Include="AWSSDK.S3" Version="4.1.100.2" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="11.0.1" />
-    <PackageReference Include="Tinyhand" Version="0.151.0" />
+    <PackageReference Include="Tinyhand" Version="0.153.0" />
     <PackageReference Include="ValueLink" Version="0.125.0" />
     <PackageReference Include="StyleCop.Analyzers" Version="1.4.47-beta">
       <PrivateAssets>all</PrivateAssets>

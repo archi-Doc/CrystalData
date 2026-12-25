@@ -64,7 +64,8 @@ public interface ISingleFiler
     /// <returns>
     /// The result and the data. Call <see cref="CrystalMemoryOwnerResult.Return"/> once after a success.<br/>
     /// <see cref="CrystalResult.NotFound"/>: the file does not exist.
-    /// <see cref="CrystalResult.CorruptedData"/> or <see cref="CrystalResult.FileOperationError"/>: the file is shorter than requested, or cannot be read.
+    /// <see cref="CrystalResult.CorruptedData"/>: the file is shorter than requested.
+    /// <see cref="CrystalResult.FileOperationError"/>: the file cannot be read at present.
     /// </returns>
     Task<CrystalMemoryOwnerResult> ReadAsync(long offset, int length);
 

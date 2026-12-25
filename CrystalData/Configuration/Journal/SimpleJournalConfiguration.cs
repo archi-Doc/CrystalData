@@ -68,7 +68,10 @@ public partial record SimpleJournalConfiguration : JournalConfiguration
     /// <summary>
     /// Gets the directory for the second copy of the journal, or <see langword="null"/> to use <see cref="CrystalOptions.DefaultBackupDirectory"/>.
     /// </summary>
-    /// <remarks>It has the same maximum size as the main directory. At the start, files that are missing in the main directory are copied from the backup.</remarks>
+    /// <remarks>
+    /// It has the same maximum size as the main directory. At the start, files that are missing in the main directory are copied from the backup.<br/>
+    /// While one of the directories fails, the journal is still written to the other one. Files that are missing in the backup are copied in the background, if their changes have not been saved in snapshots and storage files.
+    /// </remarks>
     [MemberNameAsKey]
     public DirectoryConfiguration? BackupDirectoryConfiguration { get; init; }
 
@@ -93,7 +96,7 @@ public partial record SimpleJournalConfiguration : JournalConfiguration
     /// <summary>
     /// Gets or sets the maximum size of one change in bytes: 16 KB.
     /// </summary>
-    /// <remarks>A larger change is not journaled, and an error is logged. It is saved with the next snapshot. Keep large data in a <see cref="StoragePoint{TData}"/>.</remarks>
+    /// <remarks>A larger change is not journaled, and an error is logged. The crystal or the storage point is saved within about a second instead. Keep large data in a <see cref="StoragePoint{TData}"/>.</remarks>
     [IgnoreMember]
     public int MaxRecordLength { get; protected set; } = 1024 * 16; // 16 KB
 

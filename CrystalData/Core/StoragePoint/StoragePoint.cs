@@ -16,9 +16,10 @@ namespace CrystalData;
 /// <typeparam name="TData">The data type: a class that Tinyhand can serialize, including <c>byte[]</c>, <see cref="string"/>, and a <c>GoshujinClass</c>.</typeparam>
 /// <remarks>
 /// <b>Declaration</b>: use it as a member of a class with <c>[TinyhandObject(Structural = true)]</c>, and set <see cref="CrystalConfiguration.StorageConfiguration"/> of the crystal.
-/// Without a storage, the data is saved as a part of the crystal.<br/>
+/// Without a storage, the data is saved as a part of the crystal, and its changes are not recorded in the journal.<br/>
 /// <b>Reading</b>: <see cref="TryGet()"/>. <b>Changing</b>: <see cref="TryLock(AcquisitionMode, Func{IStructuralObject, TData}?)"/>.
 /// Do not keep a reference to the data, and do not change it outside a scope: changes of an object that has been released are not saved.<br/>
+/// <b>Threads</b>: the methods can be called by several threads, but the data is only protected in a scope.<br/>
 /// <b>Saving</b>: changes of structural data are saved automatically. If <typeparamref name="TData"/> is not structural, call <see cref="AddToSaveQueue()"/> after a change.<br/>
 /// <b>Deleting</b>: call <see cref="DeleteData(DateTime, bool)"/>. Removing or replacing the storage point does not delete its files.<br/>
 /// <b>Derived classes</b>: use keys from 1, because key 0 is reserved. A derived class always needs a storage; without it, the data is not saved.
@@ -92,7 +93,7 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     public bool IsPinned => this.storageObject?.IsPinned == true;
 
     /// <summary>
-    /// Gets a value indicating whether locking has been disabled with <c>scope.SetControlState(DataControlState.NotLockable)</c>.
+    /// Gets a value indicating whether locking has been disabled with <c>scope.SetControlState(DataControlState.NotLockable)</c>. Only <see cref="AcquisitionMode.GetOnlyIgnoreState"/> can still lock the data.
     /// </summary>
     public bool IsNotLockable => this.storageObject?.IsNotLockable == true;
 
@@ -118,7 +119,7 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     /// Replaces the data. Prefer <see cref="TryLock(AcquisitionMode, Func{IStructuralObject, TData}?)"/>, because other code can still use the old object.
     /// </summary>
     /// <param name="data">The new data.</param>
-    /// <remarks>This method waits until the data is not locked. It has no effect if the storage point has been deleted, or if the data is pinned.</remarks>
+    /// <remarks>This method waits until the data is not locked. It has no effect if the data is pinned, or if <see cref="TryLock(AcquisitionMode, Func{IStructuralObject, TData}?)"/> would return <see cref="DataScopeResult.Obsolete"/>.</remarks>
     public void Set(TData data)
         => this.GetOrCreateStorageObject().Set(data);
 
@@ -168,8 +169,8 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     /// <param name="factory">Creates the new data from this storage point. By default, the data is created with default values.</param>
     /// <returns>
     /// The scope. <b>Check <see cref="DataScope{TData}.IsValid"/>, and always dispose the scope.</b> <see cref="DataScope{TData}.Result"/> is the reason of a failure:
-    /// <see cref="DataScopeResult.NotFound"/>, <see cref="DataScopeResult.AlreadyExists"/>, <see cref="DataScopeResult.Timeout"/>, <see cref="DataScopeResult.Obsolete"/> (deleted),
-    /// <see cref="DataScopeResult.NotLockable"/>, or <see cref="DataScopeResult.Shutdown"/>.
+    /// <see cref="DataScopeResult.NotFound"/>, <see cref="DataScopeResult.AlreadyExists"/>, <see cref="DataScopeResult.Timeout"/>, <see cref="DataScopeResult.Obsolete"/> (deleted, or never used before the object that contains this storage point was released: get this storage point again),
+    /// <see cref="DataScopeResult.NotLockable"/> (see <see cref="IsNotLockable"/>), or <see cref="DataScopeResult.Shutdown"/> (<see cref="CrystalControl.StoreAndRip(CancellationToken)"/> has started).
     /// </returns>
     /// <remarks>
     /// The lock is not reentrant. A scope can be held across <see langword="await"/>, but dispose it before you save this storage point or the crystal that contains it.
@@ -188,8 +189,8 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     /// <param name="factory">Creates the new data from this storage point. By default, the data is created with default values.</param>
     /// <returns>
     /// The scope. <b>Check <see cref="DataScope{TData}.IsValid"/>, and always dispose the scope.</b> <see cref="DataScope{TData}.Result"/> is the reason of a failure:
-    /// <see cref="DataScopeResult.NotFound"/>, <see cref="DataScopeResult.AlreadyExists"/>, <see cref="DataScopeResult.Timeout"/>, <see cref="DataScopeResult.Obsolete"/> (deleted),
-    /// <see cref="DataScopeResult.NotLockable"/>, or <see cref="DataScopeResult.Shutdown"/>.
+    /// <see cref="DataScopeResult.NotFound"/>, <see cref="DataScopeResult.AlreadyExists"/>, <see cref="DataScopeResult.Timeout"/>, <see cref="DataScopeResult.Obsolete"/> (deleted, or never used before the object that contains this storage point was released: get this storage point again),
+    /// <see cref="DataScopeResult.NotLockable"/> (see <see cref="IsNotLockable"/>), or <see cref="DataScopeResult.Shutdown"/> (<see cref="CrystalControl.StoreAndRip(CancellationToken)"/> has started).
     /// </returns>
     /// <remarks>
     /// The lock is not reentrant. A scope can be held across <see langword="await"/>, but dispose it before you save this storage point or the crystal that contains it.
@@ -214,9 +215,6 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     public ValueTask<DataScope<TData>> TryLock(AcquisitionMode acquisitionMode = AcquisitionMode.GetOrCreate, Func<IStructuralObject, TData>? factory = default)
         => this.GetOrCreateStorageObject().TryLock<TData>(this, acquisitionMode, ValueLinkSettings.LockTimeout, default, factory);
 
-    ValueTask<DataScope<TData>> IDataLocker<TData>.TryLock(AcquisitionMode acquisitionMode, TimeSpan timeout, CancellationToken cancellationToken, Func<IStructuralObject, TData>? factory)
-        => this.GetOrCreateStorageObject().TryLock<TData>(this, acquisitionMode, timeout, cancellationToken, factory);
-
     /// <summary>
     /// Releases the lock. The scope calls it when it is disposed: dispose the scope instead of calling this method.
     /// </summary>
@@ -226,9 +224,12 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     /// Loads or creates the data, and keeps it in memory. It does not lock the data.
     /// </summary>
     /// <returns>The data. It is not released until it is unpinned.</returns>
-    /// <remarks>Pinned data does not count for <see cref="CrystalOptions.MemoryUsageLimit"/>. To unpin it, lock it and call <c>scope.SetControlState(DataControlState.None)</c>.</remarks>
-    /// <exception cref="InvalidOperationException">The storage point has been deleted.</exception>
-    /// <exception cref="IOException">A file that is required exists but cannot be read. Try it again later.</exception>
+    /// <remarks>
+    /// Pinned data does not count for <see cref="CrystalOptions.MemoryUsageLimit"/>. To unpin it, lock it and call <c>scope.SetControlState(DataControlState.None)</c>.<br/>
+    /// If a release of the data has begun, but waits for a writer of a <c>RepeatableRead</c> collection in the data, this method also waits for it.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">The storage point has been deleted, or was never used before the object that contains it was released.</exception>
+    /// <exception cref="IOException">A file that is required cannot be read or written. Try it again later.</exception>
     public ValueTask<TData> PinData()
         => this.GetOrCreateStorageObject().PinData<TData>();
 
@@ -297,12 +298,15 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     /// <param name="storeMode">
     /// <see cref="StoreMode.StoreOnly"/> to keep the data in memory,
     /// <see cref="StoreMode.TryRelease"/> to release it if it is not locked, or
-    /// <see cref="StoreMode.ForceRelease"/> to wait until it can be released.
+    /// <see cref="StoreMode.ForceRelease"/> to wait for the lock, and to release it even if a <c>RepeatableRead</c> collection has a writer. Changes that the writer commits later are lost.
     /// </param>
     /// <returns>
     /// <see langword="true"/> if the data was saved, or has not changed; <see langword="false"/> if it is in use, and was not saved or released.
     /// </returns>
     /// <remarks>
+    /// <see cref="StoreMode.TryRelease"/> also fails if a storage point in the data is locked, or a <c>RepeatableRead</c> collection in the data has a writer.
+    /// In the second case, collections that are members of the data accept new writers only after the writer has finished, and the background task has released the data. Pinned data is saved, but stays in memory.<br/>
+    /// Without a storage (<see cref="IsEnabled"/> is <see langword="false"/>), the data is not saved by this method. Save the crystal that contains it.<br/>
     /// Dispose your scopes before you await this method. Otherwise, it waits forever.<br/>
     /// The journal and the metadata of the storage are not saved. After a crash, new data can therefore be missing. Call <see cref="CrystalControl.Store(CancellationToken)"/> if everything must be on the disk.
     /// </remarks>
@@ -322,15 +326,17 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     /// <summary>
     /// Waits until the data is not locked, and deletes it with its files, including the storage points in the data.
     /// </summary>
-    /// <param name="forceDeleteAfter">The UTC time after which locks of objects in the data are ignored. By default, there is no limit. This method always waits for the scope of this storage point.</param>
+    /// <param name="forceDeleteAfter">The UTC time after which the scopes of this storage point, and of the storage points in the data, are ignored. By default, there is no limit.</param>
     /// <param name="writeJournal">Not used.</param>
     /// <returns>A task that completes when the data has been deleted.</returns>
     /// <remarks>
     /// Do not call this method while you hold a scope of this storage point, because it waits for the scope. Call <c>scope.UnlockAndDelete()</c> instead.<br/>
+    /// The files are deleted when the journal, or the metadata of the storage if there is no journal, has been saved. A crash before that restores the data.<br/>
     /// The storage point cannot be used again: assign a new <see cref="StoragePoint{TData}"/>.
     /// </remarks>
+    /// <exception cref="IOException">The file exists but cannot be read, so the storage points in the data cannot be found. Call this method again.</exception>
     public virtual Task DeleteData(DateTime forceDeleteAfter = default, bool writeJournal = true)
-        => ReplayScope.IsActive ? Task.CompletedTask : this.GetOrCreateStorageObject().DeleteData(forceDeleteAfter, writeJournal); // The deletion of the point has its own journal record.
+        => ReplayScope.IsActive ? Task.CompletedTask : this.GetOrCreateStorageObject().DeleteData(forceDeleteAfter); // The deletion of the point has its own journal record.
 
     /*void IStructuralObject.SetupStructure(IStructuralObject? parent, int key)
     {
@@ -357,6 +363,17 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
                 this.storageObject = null;
                 return true;
             }
+            else if (record == JournalRecordType.AddCustom)
+            {// The data of this point was moved to the storage, see StorageObject.RecordPointId(). It is ignored if another point was assigned in the meantime.
+                var pointId = reader.ReadUInt64();
+                if (this.pointId == 0)
+                {
+                    this.pointId = pointId;
+                    this.storageObject = null;
+                }
+
+                return true;
+            }
         }
 
         return false;
@@ -365,7 +382,7 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     #endregion
 
     Task IDataLocker<TData>.DeletePoint(DateTime forceDeleteAfter, bool writeJournal)
-        => ReplayScope.IsActive ? Task.CompletedTask : this.GetOrCreateStorageObject().DeleteData(forceDeleteAfter, writeJournal);
+        => ReplayScope.IsActive ? Task.CompletedTask : this.GetOrCreateStorageObject().DeleteData(forceDeleteAfter);
 
     #region Tinyhand
 
@@ -374,6 +391,16 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
         if (v is null)
         {
             writer.WriteNil();
+        }
+        else if (SnapshotScope.StorageObjects is { } storageObjects)
+        {// The point may not have been accessed since the journal was applied to its data.
+            var storageMap = v.GetStorageMap();
+            if ((v.storageObject ?? storageMap.StorageControl.TryGet(v.pointId, storageMap)) is { } x)
+            {
+                storageObjects.Add(x);
+            }
+
+            writer.Write(v.pointId);
         }
         else if (v.storageObject is null)
         {// In-class
@@ -401,6 +428,10 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
             }
 
             storageObject.SerializeStoragePoint(ref writer, options);
+            if (storageObject.IsMoving && storageObject.IsStoredInParent && !SnapshotScope.IsActive && !ReplayScope.IsActive)
+            {// The parent is probably written to the journal (e.g. it is added to a collection). This is tested after the identifier has been written, since another thread can move the data in between.
+                storageObject.storageControl.HoldJournal(storageObject);
+            }
         }
     }
 
@@ -445,6 +476,10 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
         else
         {
             obj.pointId = v.pointId;
+            if (v.storageObject is { IsMoving: true, } movingObject)
+            {// It is necessary to serialize the copy, see HoldJournal().
+                obj.storageObject = movingObject;
+            }
         }
 
         return obj;
@@ -491,8 +526,14 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
                     try
                     {
                         this.MoveToStorageMap(storageObject, storageMap, true);
-                        this.TryRecordPointId(storageObject);
-                        ((IStructuralObject)this).StructuralRoot?.AddToSaveQueue();
+                        if (storageObject.IsEnabled)
+                        {
+                            this.TryRecordPointId(storageObject);
+                        }
+                        else if (!storageObject.HasData)
+                        {
+                            return CreateObsoleteStorageObject();
+                        }
                     }
                     finally
                     {
@@ -511,8 +552,13 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
         }
 
         var previousPointId = this.pointId;
-        storageMap.StorageControl.GetOrCreate<TData>(ref this.pointId, ref this.storageObject, storageMap);
+        storageMap.StorageControl.GetOrCreate<TData>(ref this.pointId, ref this.storageObject, storageMap, this);
         storageObject = this.storageObject;
+        if (storageObject is null)
+        {
+            return CreateObsoleteStorageObject();
+        }
+
         storageObject.SetTypeIdentifier<TData>(); // If the TypeIdentifier is changed, serialization becomes impossible, so update it.
         if (!storageMap.IsEnabled)
         {
@@ -522,7 +568,6 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
         if (this.pointId != previousPointId)
         {
             this.TryRecordPointId(storageObject);
-            ((IStructuralObject)this).StructuralRoot?.AddToSaveQueue(); // The parent holds the identifier.
         }
 
         return storageObject;
@@ -533,7 +578,17 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
         ulong pointId = 0;
         StorageObject? storageObject = null;
         StorageMap.Disabled.StorageControl.GetOrCreate<TData>(ref pointId, ref storageObject, StorageMap.Disabled);
-        storageObject.SetTypeIdentifier<TData>(); // If the TypeIdentifier is changed, serialization becomes impossible, so update it.
+        storageObject!.SetTypeIdentifier<TData>(); // If the TypeIdentifier is changed, serialization becomes impossible, so update it.
+        return storageObject;
+    }
+
+    /// <summary>
+    /// Creates the object of a point without an identifier whose parent has been released. New data would be lost without notice, since the parent is not saved again.
+    /// </summary>
+    private static StorageObject CreateObsoleteStorageObject()
+    {
+        var storageObject = CreateDisabledStorageObject();
+        ObjectProtectionStateHelper.ForceDelete(ref storageObject.protectionState);
         return storageObject;
     }
 
@@ -558,9 +613,14 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     {
         StorageObject? reference = storageObject;
         var file = isLocked ? default : storageObject.CreateFirstFile(storageMap);
-        if (!storageMap.StorageControl.GetOrCreate<TData>(ref this.pointId, ref reference, storageMap, file) && file is not null)
+        if (!storageMap.StorageControl.GetOrCreate<TData>(ref this.pointId, ref reference, storageMap, this, file) && file is not null)
         {// Another thread has moved the data.
             storageMap.Migration!.DiscardFile(file);
+        }
+
+        if (!storageObject.IsEnabled)
+        {// The parent has been released, so the data stays in it.
+            return;
         }
 
         storageObject.RecordInlineData(isLocked);
@@ -568,16 +628,12 @@ public partial class StoragePoint<TData> : ITinyhandSerializable<StoragePoint<TD
     }
 
     /// <summary>
-    /// Records the identifier in the journal of the parent. If the data cannot be restored yet, the parent must keep the previous data.
+    /// Records the identifier in the journal of the parent. If the data cannot be restored yet, the parent must keep the previous data, and the identifier is recorded later.
     /// </summary>
     private void TryRecordPointId(StorageObject storageObject)
     {
-        if (!storageObject.IsRestorable)
-        {
-            return;
-        }
-
-        if (((IStructuralObject)this).TryGetJournalWriter(out var root, out var writer, true))
+        if (!storageObject.storageControl.TryPostponeRecord(storageObject, this) &&
+            ((IStructuralObject)this).TryGetJournalWriter(out var root, out var writer, true))
         {
             writer.Write(JournalRecordType.Value);
             writer.Write(this.pointId);

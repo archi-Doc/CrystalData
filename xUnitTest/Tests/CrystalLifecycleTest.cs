@@ -3,6 +3,7 @@
 using CrystalData;
 using Microsoft.Extensions.DependencyInjection;
 using Tinyhand;
+using ValueLink;
 using Xunit;
 
 namespace xUnitTest.CrystalDataTest;
@@ -76,6 +77,57 @@ public class CrystalLifecycleTest
         crystal.Data.Value = 42;
         await scope.Control.Store(TestContext.Current.CancellationToken);
         Assert.Empty(Directory.GetFiles(scope.DirectoryPath, "value*"));
+    }
+
+    [Fact]
+    public async Task SingletonIsUsedAfterARelease()
+    {// The DI container keeps the same object, although the data of other crystals is loaded again.
+        var directory = Directory.CreateTempSubdirectory("CrystalData-Lifecycle-").FullName;
+        try
+        {
+            var (control, data, items) = await Start();
+            data.First = 1;
+            Add(items, 1);
+            await control.StoreAndRelease(TestContext.Current.CancellationToken);
+            data.First = 2; // This change must not be replaced with the saved data.
+            Add(items, 2); // The collection still accepts writers.
+            Assert.Same(data, control.GetCrystal<RecoveryData>().Data);
+            Assert.Same(items, control.GetCrystal<ReleaseItem.GoshujinClass>().Data);
+            Assert.Equal(2, data.First);
+            await control.StoreAndRip(TestContext.Current.CancellationToken);
+
+            (control, data, items) = await Start();
+            Assert.Equal(2, data.First);
+            Assert.Equal([1, 2,], items.GetArray().Select(x => x.Id).Order());
+            await control.StoreAndRip(TestContext.Current.CancellationToken);
+        }
+        finally
+        {
+            TestHelper.TryDeleteDirectory(directory);
+        }
+
+        async Task<(CrystalControl Control, RecoveryData Data, ReleaseItem.GoshujinClass Items)> Start()
+        {
+            var product = new CrystalUnit.Builder()
+                .ConfigureCrystal((unitContext, context) =>
+                {
+                    unitContext.Services.AddSingleton<RecoveryData>();
+                    unitContext.Services.AddSingleton<ReleaseItem.GoshujinClass>();
+                    context.SetCrystalOptions(new() { DataDirectory = directory, });
+                    context.AddCrystal<RecoveryData>(new(new LocalFileConfiguration("Data.tinyhand")));
+                    context.AddCrystal<ReleaseItem.GoshujinClass>(new(new LocalFileConfiguration("Items.tinyhand")));
+                }).Build();
+            var provider = product.Context.ServiceProvider;
+            var control = provider.GetRequiredService<CrystalControl>();
+            Assert.Equal(CrystalResult.Success, await control.PrepareAndLoad(false));
+            return (control, provider.GetRequiredService<RecoveryData>(), provider.GetRequiredService<ReleaseItem.GoshujinClass>());
+        }
+
+        static void Add(ReleaseItem.GoshujinClass items, int id)
+        {
+            using var writer = items.TryLock(id, AcquisitionMode.CreateOnly);
+            Assert.NotNull(writer?.Commit());
+        }
     }
 
     [Fact]

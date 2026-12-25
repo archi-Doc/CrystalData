@@ -132,7 +132,8 @@ public partial class CrystalControl
                         return default;
                     }
 
-                    var startingPosition = BaseHelper.CircularMax(excess.Start, this.crystalControl.CrystalSupplement.ObsoleteJournalPosition);
+                    var obsoletePosition = this.crystalControl.CrystalSupplement.ObsoleteJournalPosition;
+                    var startingPosition = BaseHelper.CircularMax(excess.Start, obsoletePosition);
                     while (this.crystalControl.indexedPosition.CircularCompareTo(startingPosition) > 0)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
@@ -147,6 +148,11 @@ public partial class CrystalControl
                         {
                             return default;
                         }
+                    }
+
+                    if (excess.Start.CircularCompareTo(Waypoint.ValidJournalPosition) > 0 && excess.Start.CircularCompareTo(obsoletePosition) > 0)
+                    {// Some files before the first one have been lost: they were not deleted because of the capacity.
+                        this.crystalControl.AddLostRecords(obsoletePosition, excess.Start);
                     }
                 }
 

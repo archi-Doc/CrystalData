@@ -44,9 +44,9 @@ public class CrystalTest
         var crystal = await TestHelper.CreateAndStartCrystal<CreditData.GoshujinClass>(true);
 
         var g = crystal.Data;
-        await crystal.StoreData(StoreMode.ForceRelease);
+        await TestHelper.Release(crystal);
 
-        await crystal.PrepareAndLoad(false);
+        await TestHelper.Load(crystal);
         g = crystal.Data;
 
         CreditData creditData;
@@ -63,8 +63,8 @@ public class CrystalTest
             }
         }
 
-        await crystal.StoreData(StoreMode.ForceRelease);
-        await crystal.PrepareAndLoad(false);
+        await TestHelper.Release(crystal);
+        await TestHelper.Load(crystal);
         g = crystal.Data;
 
         var ww = g.TryGet(1);
@@ -83,9 +83,9 @@ public class CrystalTest
         var crystal = await TestHelper.CreateAndStartCrystal2<CreditData.GoshujinClass>();
 
         var g = crystal.Data;
-        await crystal.StoreData(StoreMode.ForceRelease);
+        await TestHelper.Release(crystal);
 
-        await crystal.PrepareAndLoad(false);
+        await TestHelper.Load(crystal);
         g = crystal.Data;
 
         CreditData creditData;
@@ -102,8 +102,8 @@ public class CrystalTest
             }
         }
 
-        await crystal.StoreData(StoreMode.ForceRelease);
-        await crystal.PrepareAndLoad(false);
+        await TestHelper.Release(crystal);
+        await TestHelper.Load(crystal);
         g = crystal.Data;
 
         var ww = g.TryGet(1);

@@ -40,7 +40,7 @@ public readonly struct PrepareParam
     public readonly bool UseQuery;
 
     /// <summary>
-    /// The data type for which the object is prepared. It is used for messages.
+    /// The data type for which the object is prepared. It is named in the log if a directory or a bucket cannot be used.
     /// </summary>
     public readonly Type DataType;
 

@@ -15,7 +15,7 @@ internal partial class SimpleStorage
     private const string KeepText = """
         The metadata of this storage has been lost or damaged, so the directory can contain files that are not listed in it.
         CrystalData does not delete such files as long as this file exists.
-        If you do not need them, delete this file: unlisted files are then deleted after the next crash.
+        If you do not need them, delete this file (also in the backup directory): unlisted files are then deleted after the next crash.
         """;
 
     private const int NumberOfDirectories = 256;
@@ -54,7 +54,7 @@ internal partial class SimpleStorage
     }
 
     /// <summary>
-    /// Reads the last part of a path that was created by <see cref="FileToPath(uint)"/>.
+    /// Reads the last part of a path that was created by <see cref="FileToPath(string, uint)"/>.
     /// </summary>
     private static bool TryParseName(ReadOnlySpan<char> path, int length, out uint number)
     {
@@ -90,8 +90,9 @@ internal partial class SimpleStorage
         }
 
         this.keepsUnlistedFiles = true;
-        if (!await this.HasDataFiles(filer).ConfigureAwait(false))
-        {// New storage
+        if (!await this.HasDataFiles(filer, this.directory).ConfigureAwait(false) &&
+            (this.backupFiler is null || !await this.HasDataFiles(this.backupFiler, this.backupDirectory).ConfigureAwait(false)))
+        {// New storage. If only the main directory has been lost, the latest data can be in the backup.
             return;
         }
 
@@ -102,11 +103,11 @@ internal partial class SimpleStorage
     }
 
     /// <summary>
-    /// Determines whether the main directory contains files with data, or cannot be listed.
+    /// Determines whether a directory contains files with data, or cannot be listed.
     /// </summary>
-    private async Task<bool> HasDataFiles(IFiler filer)
+    private async Task<bool> HasDataFiles(IFiler filer, string baseDirectory)
     {
-        if (await this.ListDirectories(filer).ConfigureAwait(false) is not { } directories)
+        if (await this.ListDirectories(filer, baseDirectory).ConfigureAwait(false) is not { } directories)
         {
             return true;
         }
@@ -114,7 +115,7 @@ internal partial class SimpleStorage
         for (var i = 0; i < NumberOfDirectories; i++)
         {
             if (directories[i] &&
-                await this.ListFiles(filer, this.directory, i).ConfigureAwait(false) is not { Count: 0, })
+                await this.ListFiles(filer, baseDirectory, i).ConfigureAwait(false) is not { Count: 0, })
             {
                 return true;
             }
@@ -126,17 +127,11 @@ internal partial class SimpleStorage
     /// <summary>
     /// Gets the directories of the data files, whose names are the first byte of the file numbers.
     /// </summary>
-    /// <returns>Whether each directory may exist, or <see langword="null"/> if the main directory cannot be listed.</returns>
-    private async Task<bool[]?> ListDirectories(IFiler filer)
+    /// <returns>Whether each directory may exist, or <see langword="null"/> if the base directory cannot be listed.</returns>
+    private async Task<bool[]?> ListDirectories(IFiler filer, string baseDirectory)
     {
         var directories = new bool[NumberOfDirectories];
-        if (this.directory.Length == 0)
-        {// The path of the root cannot be listed.
-            Array.Fill(directories, true);
-            return directories;
-        }
-
-        var (result, list) = await filer.TryListAsync(this.directory, this.timeout).ConfigureAwait(false);
+        var (result, list) = await filer.TryListAsync(baseDirectory, this.timeout).ConfigureAwait(false);
         if (result.IsFailure())
         {
             return default;
@@ -191,6 +186,7 @@ internal partial class SimpleStorage
         private readonly HashSet<uint> missingFiles = new();
         private readonly DateTime timeLimit = GetTimeLimit(storage.crystalControl);
         private bool[]? directories;
+        private bool[]? backupDirectories;
         private uint[] referencedFiles = [];
         private int referencedIndex;
         private int directoryNumber;
@@ -263,17 +259,32 @@ internal partial class SimpleStorage
 
         private async Task<bool> Prepare(IFiler filer)
         {
-            var (result, list) = await filer.TryListAsync(storage.MainFile(KeepFilename), storage.timeout).ConfigureAwait(false);
-            if (result.IsFailure() || list.Count > 0)
-            {
+            if (await this.HasKeepFile(filer, storage.MainFile(KeepFilename)).ConfigureAwait(false) ||
+                (storage.backupFiler is not null && await this.HasKeepFile(storage.backupFiler, storage.BackupFile(KeepFilename)).ConfigureAwait(false)))
+            {// The backup is examined, too, and the main directory may have been lost.
                 return false;
             }
 
             // The references are obtained first, so that all of these files exist when the directories are listed.
             this.referencedFiles = storage.storageMap.GetReferencedFiles();
             Array.Sort(this.referencedFiles);
-            this.directories = await storage.ListDirectories(filer).ConfigureAwait(false);
-            return this.directories is not null;
+            this.directories = await storage.ListDirectories(filer, storage.directory).ConfigureAwait(false);
+            if (this.directories is null || storage.backupFiler is null)
+            {
+                return this.directories is not null;
+            }
+
+            this.backupDirectories = await storage.ListDirectories(storage.backupFiler, storage.backupDirectory).ConfigureAwait(false);
+            return this.backupDirectories is not null;
+        }
+
+        /// <summary>
+        /// Determines whether the file exists, or cannot be listed.
+        /// </summary>
+        private async Task<bool> HasKeepFile(IFiler filer, string path)
+        {
+            var (result, list) = await filer.TryListAsync(path, storage.timeout).ConfigureAwait(false);
+            return result.IsFailure() || list.Count > 0;
         }
 
         private async Task<bool> ExamineDirectory(IFiler filer)
@@ -287,17 +298,21 @@ internal partial class SimpleStorage
                     return false;
                 }
 
-                foreach (var x in files)
-                {
-                    if (x.Value != default && x.Value < this.timeLimit &&
-                        storage.storageData?.TryGetValue(x.Key, out _) == false)
-                    {
-                        this.unlistedFiles.Add(x.Key);
-                    }
-                }
+                this.AddUnlistedFiles(files);
             }
 
             Dictionary<uint, DateTime>? backupFiles = default;
+            if (this.backupDirectories?[this.directoryNumber] == true)
+            {// The main file may not have been written, or the main directory may have been lost.
+                backupFiles = await storage.ListFiles(storage.backupFiler!, storage.backupDirectory, this.directoryNumber).ConfigureAwait(false);
+                if (backupFiles is null)
+                {
+                    return false;
+                }
+
+                this.AddUnlistedFiles(backupFiles);
+            }
+
             for (; this.referencedIndex < this.referencedFiles.Length; this.referencedIndex++)
             {
                 var file = this.referencedFiles[this.referencedIndex];
@@ -305,27 +320,25 @@ internal partial class SimpleStorage
                 {
                     break;
                 }
-                else if (files?.ContainsKey(file) == true)
-                {
-                    continue;
-                }
-
-                if (backupFiles is null && storage.backupFiler is { } backupFiler)
-                {
-                    backupFiles = await storage.ListFiles(backupFiler, storage.backupDirectory, this.directoryNumber).ConfigureAwait(false);
-                    if (backupFiles is null)
-                    {
-                        return false;
-                    }
-                }
-
-                if (backupFiles?.ContainsKey(file) != true)
+                else if (files?.ContainsKey(file) != true && backupFiles?.ContainsKey(file) != true)
                 {
                     this.missingFiles.Add(file);
                 }
             }
 
             return true;
+        }
+
+        private void AddUnlistedFiles(Dictionary<uint, DateTime> files)
+        {
+            foreach (var x in files)
+            {
+                if (x.Value != default && x.Value < this.timeLimit &&
+                    storage.storageData?.TryGetValue(x.Key, out _) == false)
+                {
+                    this.unlistedFiles.Add(x.Key);
+                }
+            }
         }
 
         /// <summary>

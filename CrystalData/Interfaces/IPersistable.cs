@@ -18,7 +18,7 @@ public interface IPersistable
     /// <param name="storeMode">
     /// <see cref="StoreMode.StoreOnly"/> to keep the data in memory,
     /// <see cref="StoreMode.TryRelease"/> to release it if it is not in use, or
-    /// <see cref="StoreMode.ForceRelease"/> to wait until it can be released.
+    /// <see cref="StoreMode.ForceRelease"/> to wait for locked storage points, and to release it even if a <c>RepeatableRead</c> collection has a writer. Changes that the writer commits later are lost.
     /// </param>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>
@@ -31,7 +31,9 @@ public interface IPersistable
     /// <remarks>
     /// Always check the result. After a failure, a crystal is saved again after <see cref="CrystalOptions.SaveDelay"/>.<br/>
     /// Release the locks and dispose the scopes of the data before you await this method. Otherwise, it waits forever.<br/>
-    /// Only this object is saved. To save the journal and the metadata of the storages, too, call <see cref="CrystalControl.Store(CancellationToken)"/>.
+    /// A crystal is saved with its storage points, except those of the objects in a <c>Serializable</c> collection. The journal and the metadata of the storage, which are needed to find new files of storage points after a crash, are not always saved. To save everything, call <see cref="CrystalControl.Store(CancellationToken)"/>.<br/>
+    /// After a release, get the data of a crystal again. The result is <see cref="CrystalResult.DataIsLocked"/> if the data is changed all the time, or if a <c>RepeatableRead</c> collection in it has a writer.
+    /// If this collection is a member of the data, the background task completes the release after the writer has finished. Data that is registered as a singleton is not released.
     /// </remarks>
     /// <exception cref="IOException">The data of a storage point cannot be saved.</exception>
     /// <exception cref="OperationCanceledException">The operation was canceled.</exception>

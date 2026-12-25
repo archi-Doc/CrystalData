@@ -28,25 +28,12 @@ internal readonly struct BookTitle
         if (base32.Length == LengthInBase32 &&
             Base32Sort.Default.FromStringToSpan(base32, bytes, out var written) && written == Length)
         {
-            return TryParse(bytes, out bookTitle);
+            bookTitle = new(BinaryPrimitives.ReadUInt64BigEndian(bytes), BinaryPrimitives.ReadUInt64LittleEndian(bytes.Slice(sizeof(ulong))));
+            return true;
         }
 
         bookTitle = default;
         return false;
-    }
-
-    public static bool TryParse(ReadOnlySpan<byte> span, out BookTitle bookTitle)
-    {
-        if (span.Length != Length)
-        {
-            bookTitle = default;
-            return false;
-        }
-
-        var journalPosition = BinaryPrimitives.ReadUInt64BigEndian(span);
-        var hash = BinaryPrimitives.ReadUInt64LittleEndian(span.Slice(sizeof(ulong)));
-        bookTitle = new(journalPosition, hash);
-        return true;
     }
 
     public readonly ulong JournalPosition;

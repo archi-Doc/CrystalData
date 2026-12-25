@@ -366,7 +366,7 @@ public class CrashRecoveryTest
         crystal2.Data.Value = 2;
         await scope.Crash();
 
-        // The second book is lost, so the books before it are not usable.
+        // The second book is lost, so the changes before it are applied, and the change in it is not.
         var books = Directory.GetFiles(scope.JournalDirectory, "*.incomplete").Order(StringComparer.Ordinal).ToArray();
         Assert.True(books.Length >= 3);
         File.Delete(books[1]);
@@ -377,6 +377,7 @@ public class CrashRecoveryTest
             x.Add<RecoveryData2>();
         });
         Assert.Equal(2, control.GetCrystal<RecoveryData2>().Data.Value);
+        Assert.Equal((1, 0), (control.GetCrystal<RecoveryData>().Data.First, control.GetCrystal<RecoveryData>().Data.Second));
     }
 
     private static async Task Modify(StoragePoint<RecoveryData> point, Action<RecoveryData> action)

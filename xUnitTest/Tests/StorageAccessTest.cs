@@ -72,6 +72,7 @@ public class StorageAccessTest
         using (var dataScope = await point.TryLock(AcquisitionMode.GetOnlyIgnoreState))
         {
             Assert.Equal(DataScopeResult.Retrieved, dataScope.Result);
+            Assert.Equal(DataControlState.NotLockable, dataScope.GetControlState());
             Assert.Same(data, dataScope.Data);
             dataScope.SetControlState(DataControlState.None);
         }

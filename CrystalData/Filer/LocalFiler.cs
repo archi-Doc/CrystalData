@@ -2,22 +2,34 @@
 
 using System.Collections.Concurrent;
 using System.IO.Enumeration;
+using System.Runtime.CompilerServices;
 using CrystalData.Results;
+
+#pragma warning disable SA1202 // Elements should be ordered by access
+#pragma warning disable SA1204 // Static elements should appear before instance elements
 
 namespace CrystalData.Filer;
 
 /// <summary>
 /// The filer for local files. Use <see cref="CrystalControl.ResolveFiler(FileConfiguration)"/> to get the shared instance.
 /// </summary>
-/// <remarks>Relative paths are combined with <see cref="CrystalOptions.DataDirectory"/>. Directories are created when a file is written.</remarks>
+/// <remarks>
+/// Relative paths are combined with <see cref="CrystalOptions.DataDirectory"/>. Directories are created when a file is written.<br/>
+/// A directory that was checked by <see cref="IFiler.PrepareAndCheck(PrepareParam, PathConfiguration)"/> and has disappeared (e.g. a disconnected disk) is not created again:
+/// the operations in it return <see cref="CrystalResult.FileOperationError"/> until it returns, so that its files are not treated as lost.
+/// It is created again if it was deleted with <see cref="IFiler.DeleteDirectoryAsync(string, bool, TimeSpan)"/> or <see cref="CrystalControl.DeleteDirectory(DirectoryConfiguration)"/>.
+/// </remarks>
 public class LocalFiler : FilerBase, IFiler
 {
+    private static readonly StringComparer PathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    private static readonly StringComparison PathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
     /// <summary>
     /// Initializes a new instance of the <see cref="LocalFiler"/> class. It is called by <see cref="CrystalControl"/>.
     /// </summary>
     /// <param name="root">The root of the background tasks.</param>
     public LocalFiler(ExecutionRoot root)
-        : base(root, 32, OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+        : base(root, 32, PathComparer)
     {
     }
 
@@ -29,13 +41,7 @@ public class LocalFiler : FilerBase, IFiler
     /// <returns><see cref="AddStorageResult.Success"/>, or <see cref="AddStorageResult.WriteError"/> if the directory cannot be created.</returns>
     public static AddStorageResult CheckDirectory(CrystalControl crystalControl, string directory)
     {
-        var result = CheckPath(crystalControl, directory);
-        if (!result.Success)
-        {
-            return AddStorageResult.WriteError;
-        }
-
-        return AddStorageResult.Success;
+        return CheckPath(crystalControl, directory) ? AddStorageResult.Success : AddStorageResult.WriteError;
     }
 
     async Task<CrystalResult> IFiler.PrepareAndCheck(PrepareParam param, PathConfiguration configuration)
@@ -46,14 +52,19 @@ public class LocalFiler : FilerBase, IFiler
             this.logger ??= this.CrystalControl.LogUnit.RootLogService.GetLogger<LocalFiler>();
         }
 
-        var directoryPath = Path.GetDirectoryName(PathHelper.GetRootedFile(this.CrystalControl.Options.DataDirectory, configuration.Path));
+        // The path of a directory may have no separator at the end: an empty path is DataDirectory.
+        var directoryPath = PathHelper.GetRootedFile(this.CrystalControl.Options.DataDirectory, configuration.Path);
+        directoryPath = configuration is DirectoryConfiguration ? Path.TrimEndingDirectorySeparator(directoryPath) : Path.GetDirectoryName(directoryPath);
         if (directoryPath is null)
         {
+            this.LogFailedAccess(configuration.Path, param);
             return CrystalResult.NoAccess;
         }
 
-        if (!this.checkedPath.TryGetValue(directoryPath, out var accessible))
+        directoryPath = Path.GetFullPath(directoryPath); // The full path is compared with the paths of the operations.
+        if (!this.checkedPath.ContainsKey(directoryPath))
         {
+            bool accessible;
             try
             {
                 Directory.CreateDirectory(directoryPath);
@@ -61,23 +72,16 @@ public class LocalFiler : FilerBase, IFiler
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                return CrystalResult.NoAccess;
-            }
-
-            if (accessible)
-            {
-                this.checkedPath.TryAdd(directoryPath, true);
+                accessible = false;
             }
 
             if (!accessible)
             {
-                this.logger?.GetWriter(LogLevel.Fatal)?.Write(CrystalDataHashed.LocalFiler.FailedToAccess, directoryPath);
+                this.LogFailedAccess(directoryPath, param);
+                return CrystalResult.NoAccess;
             }
-        }
 
-        if (!accessible)
-        {
-            return CrystalResult.NoAccess;
+            this.checkedPath.TryAdd(directoryPath, true);
         }
 
         return CrystalResult.Success;
@@ -87,84 +91,100 @@ public class LocalFiler : FilerBase, IFiler
     public override string ToString()
         => $"LocalFiler";
 
-    /// <inheritdoc/>
-    protected override async Task ProcessJobAsync(FilerWork work, CancellationToken cancellationToken)
+    /// <summary>
+    /// Removes a directory that is deleted on purpose (e.g. the storage of a deleted crystal) from the prepared directories, so that it is created again when a file is written.
+    /// </summary>
+    /// <param name="path">The full path of the directory.</param>
+    internal void ForgetDirectory(string path)
     {
+        var directory = Path.TrimEndingDirectorySeparator(path.AsSpan());
+        foreach (var x in this.checkedPath)
+        {
+            var prepared = x.Key.AsSpan();
+            if (prepared.StartsWith(directory, PathComparison) &&
+                (prepared.Length == directory.Length || Path.EndsInDirectorySeparator(directory) || prepared[directory.Length] == Path.DirectorySeparatorChar))
+            {// The directory itself, or a directory in it
+                this.checkedPath.TryRemove(x.Key, out _);
+            }
+        }
+    }
+
+    /// <inheritdoc/>
+    protected override Task ProcessJobAsync(FilerWork work, CancellationToken cancellationToken)
+        => this.ProcessJob(work).AsTask();
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask ProcessJob(FilerWork work)
+    {// The asynchronous methods of RandomAccess are necessary although the handles are synchronous: on Windows, only they cancel a read or write that does not return (e.g. a disk that does not respond) when the filer is terminated.
         var tryCount = 0;
 
         // The full path is reused to avoid creating the same string again, except for a prefix: a full path does not end with a period on Windows.
-        var filePath = work.Type == FilerWork.WorkType.List ? CrystalControl.GetRootedFile(this.CrystalControl, work.Path) : work.QueuePath;
+        var filePath = work.Type == FilerWork.WorkType.List ? work.Path : work.QueuePath;
         work.Result = CrystalResult.Started;
         // Console.WriteLine($"{work.ToString()} -> {filePath}");
         if (work.Type == FilerWork.WorkType.Write)
         {// Write
+TryWrite:
+            tryCount++;
+            if (tryCount > 2)
+            {
+                work.Result = CrystalResult.FileOperationError;
+                return;
+            }
+
             try
             {
-TryWrite:
-                tryCount++;
-                if (tryCount > 2)
+                using (var handle = File.OpenHandle(filePath, mode: FileMode.OpenOrCreate, access: FileAccess.Write))
                 {
-                    work.Result = CrystalResult.FileOperationError;
-                    return;
-                }
+                    await RandomAccess.WriteAsync(handle, work.WriteData.Memory, work.Offset, this.CancellationToken).ConfigureAwait(false);
+                    this.logger?.GetWriter(LogLevel.Debug)?.Write($"Written[{work.WriteData.Memory.Length}] {work.Path}");
 
-                try
-                {
-                    using (var handle = File.OpenHandle(filePath, mode: FileMode.OpenOrCreate, access: FileAccess.Write))
+                    if (work.Truncate)
                     {
-                        await RandomAccess.WriteAsync(handle, work.WriteData.Memory, work.Offset, this.CancellationToken).ConfigureAwait(false);
-                        this.logger?.GetWriter(LogLevel.Debug)?.Write($"Written[{work.WriteData.Memory.Length}] {work.Path}");
-
-                        if (work.Truncate)
+                        var newSize = checked(work.Offset + work.WriteData.Memory.Length);
+                        if (RandomAccess.GetLength(handle) > newSize)
                         {
-                            var newSize = checked(work.Offset + work.WriteData.Memory.Length);
-                            if (RandomAccess.GetLength(handle) > newSize)
-                            {
-                                RandomAccess.SetLength(handle, newSize);
-                            }
+                            RandomAccess.SetLength(handle, newSize);
                         }
-
-                        work.Result = CrystalResult.Success;
                     }
+
+                    work.Result = CrystalResult.Success;
                 }
-                catch (DirectoryNotFoundException)
-                {
-                    if (Path.GetDirectoryName(filePath) is string directoryPath)
-                    {// Create directory
-                        try
-                        {
-                            Directory.CreateDirectory(directoryPath);
-                        }
-                        catch
-                        {
-                            work.Result = CrystalResult.FileOperationError;
-                            return;
-                        }
-
-                        this.logger?.GetWriter(LogLevel.Debug)?.Write($"Directory created: {directoryPath}");
+            }
+            catch (DirectoryNotFoundException)
+            {
+                if (Path.GetDirectoryName(filePath) is string directoryPath &&
+                    !this.IsUnavailable(directoryPath))
+                {// Create directory
+                    try
+                    {
+                        Directory.CreateDirectory(directoryPath);
                     }
-                    else
+                    catch
                     {
                         work.Result = CrystalResult.FileOperationError;
                         return;
                     }
 
-                    goto TryWrite;
+                    this.logger?.GetWriter(LogLevel.Debug)?.Write($"Directory created: {directoryPath}");
                 }
-                catch (OperationCanceledException)
-                {
-                    work.Result = CrystalResult.Aborted;
+                else
+                {// A new directory would hide the fact that the existing files are not available.
+                    work.Result = CrystalResult.FileOperationError;
                     return;
                 }
-                catch
-                {
-                    this.logger?.GetWriter(LogLevel.Warning)?.Write($"Retry {work.Path}");
-                    goto TryWrite;
-                }
+
+                goto TryWrite;
             }
-            finally
+            catch (OperationCanceledException)
             {
-                work.ReturnWriteData();
+                work.Result = CrystalResult.Aborted;
+                return;
+            }
+            catch
+            {
+                this.logger?.GetWriter(LogLevel.Warning)?.Write($"Retry {work.Path}");
+                goto TryWrite;
             }
         }
         else if (work.Type == FilerWork.WorkType.Read)
@@ -217,9 +237,13 @@ TryWrite:
                     return;
                 }
             }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            catch (FileNotFoundException)
             {
                 work.Result = CrystalResult.NotFound;
+            }
+            catch (DirectoryNotFoundException)
+            {// The file may exist if its directory is not available, and must not be treated as lost.
+                work.Result = this.IsUnavailable(Path.GetDirectoryName(filePath.AsSpan())) ? CrystalResult.FileOperationError : CrystalResult.NotFound;
             }
             catch (OperationCanceledException)
             {
@@ -245,8 +269,8 @@ TryWrite:
                 work.Result = CrystalResult.Success;
             }
             catch (DirectoryNotFoundException)
-            {// The file does not exist.
-                work.Result = CrystalResult.Success;
+            {// The file does not exist, unless its directory is not available.
+                work.Result = this.IsUnavailable(Path.GetDirectoryName(filePath.AsSpan())) ? CrystalResult.FileOperationError : CrystalResult.Success;
             }
             catch
             {
@@ -266,11 +290,20 @@ TryWrite:
                 }
 
                 Directory.Delete(filePath, true);
+                this.ForgetDirectory(filePath);
                 work.Result = CrystalResult.Success;
             }
             catch (DirectoryNotFoundException)
-            {// The directory does not exist.
-                work.Result = CrystalResult.Success;
+            {// The directory does not exist, unless the directory that contains it is not available.
+                if (this.IsUnavailable(Path.TrimEndingDirectorySeparator(filePath.AsSpan())))
+                {
+                    work.Result = CrystalResult.FileOperationError;
+                }
+                else
+                {
+                    this.ForgetDirectory(filePath);
+                    work.Result = CrystalResult.Success;
+                }
             }
             catch
             {
@@ -280,11 +313,10 @@ TryWrite:
         else if (work.Type == FilerWork.WorkType.List)
         {// List
             var list = new List<PathInformation>();
+            string directory = string.Empty;
+            string prefix = string.Empty;
             try
             {
-                string directory = string.Empty;
-                string prefix = string.Empty;
-
                 /*if (Directory.Exists(filePath))
                 {// filePath is a directory
                     directory = filePath;
@@ -295,6 +327,7 @@ TryWrite:
                 }*/
 
                 (directory, prefix) = StorageHelper.PathToDirectoryAndFile(filePath);
+                directory = CrystalControl.GetRootedFile(this.CrystalControl, directory); // Not before the split: an empty path is DataDirectory, which may have no separator at the end.
                 list.AddRange(new FileSystemEnumerable<PathInformation>(directory, ToPathInformation, ListOptions)
                 {// Entries that do not match the prefix are skipped without allocation.
                     ShouldIncludePredicate = (ref FileSystemEntry x) => x.FileName.StartsWith(prefix, StringComparison.Ordinal),
@@ -303,8 +336,8 @@ TryWrite:
                 work.Result = CrystalResult.Success;
             }
             catch (DirectoryNotFoundException)
-            {// No files
-                work.Result = CrystalResult.Success;
+            {// No files, unless the directory is not available: existing files must not be treated as missing.
+                work.Result = this.IsUnavailable(Path.GetFullPath(directory)) ? CrystalResult.FileOperationError : CrystalResult.Success;
             }
             catch
             {
@@ -321,38 +354,68 @@ TryWrite:
     private static readonly EnumerationOptions ListOptions = new() { AttributesToSkip = 0, IgnoreInaccessible = false, };
 
     private ILogger? logger;
-    private ConcurrentDictionary<string, bool> checkedPath = new();
+    private ConcurrentDictionary<string, bool> checkedPath = new(PathComparer); // The full paths of the directories that have been prepared.
 
     #endregion
 
     /// <inheritdoc/>
     protected override string GetQueuePath(string path)
-        => Path.GetFullPath(CrystalControl.GetRootedFile(this.CrystalControl, path));
+    {
+        if (this.CrystalControl?.Options.DataDirectory is not { Length: > 0, } directory || path.Length == 0 || Path.IsPathRooted(path))
+        {
+            return Path.GetFullPath(CrystalControl.GetRootedFile(this.CrystalControl, path));
+        }
+
+        // The separators of the system are used, since GetFullPath() creates another string only if the path is not normalized.
+        var length = directory.Length + path.Length + (Path.EndsInDirectorySeparator(directory) ? 0 : 1);
+        return Path.GetFullPath(string.Create(length, (directory, path), static (span, x) =>
+        {
+            x.directory.CopyTo(span);
+            span[x.directory.Length] = Path.DirectorySeparatorChar; // Overwritten if the directory ends with a separator.
+            x.path.CopyTo(span[^x.path.Length..]);
+            span.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+        }));
+    }
 
     private static PathInformation ToPathInformation(ref FileSystemEntry x)
         => x.IsDirectory ? new(x.ToFullPath()) : new(x.ToFullPath(), x.Length, x.LastWriteTimeUtc.UtcDateTime);
 
-    private static (bool Success, string RootedPath) CheckPath(CrystalControl crystalControl, string file)
+    private static bool CheckPath(CrystalControl crystalControl, string file)
     {
-        string rootedPath = string.Empty;
         try
         {
-            if (Path.IsPathRooted(file))
-            {
-                rootedPath = file;
-            }
-            else
-            {
-                rootedPath = Path.Combine(crystalControl.Options.DataDirectory, file);
-            }
-
-            Directory.CreateDirectory(rootedPath);
-            return (true, rootedPath);
+            Directory.CreateDirectory(CrystalControl.GetRootedFile(crystalControl, file));
+            return true;
         }
         catch
         {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Writes the location that cannot be used to the log, regardless of <see cref="CrystalOptions.EnableFilerLogger"/>: the callers only return the result.
+    /// </summary>
+    private void LogFailedAccess(string path, PrepareParam param)
+        => param.CrystalControl.LogUnit.RootLogService.GetLogger<LocalFiler>().GetWriter(LogLevel.Fatal)?.Write(CrystalDataHashed.LocalFiler.FailedToAccess, path, param.DataTypeName);
+
+    /// <summary>
+    /// Determines whether the prepared directory that contains a directory is missing: its disk or share is disconnected, or it has been moved or deleted by another program.<br/>
+    /// In this case, existing files cannot be distinguished from missing ones. The directory is not created again, since new files in an empty directory would not match the files that return.
+    /// </summary>
+    /// <param name="directory">The full path of the directory of an operation that has failed because a directory was not found.</param>
+    /// <returns><see langword="true"/> if the operation must fail; <see langword="false"/> if the directory is not in a prepared directory, or the prepared directory exists.</returns>
+    private bool IsUnavailable(ReadOnlySpan<char> directory)
+    {
+        var lookup = this.checkedPath.GetAlternateLookup<ReadOnlySpan<char>>();
+        for (; directory.Length > 0; directory = Path.GetDirectoryName(directory))
+        {
+            if (lookup.TryGetValue(directory, out var prepared, out _))
+            {
+                return !Directory.Exists(prepared);
+            }
         }
 
-        return (false, rootedPath);
+        return false;
     }
 }

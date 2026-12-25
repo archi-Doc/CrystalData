@@ -94,6 +94,22 @@ public class StorageIntegrityTest
     }
 
     [Fact]
+    public void InvalidRecordsDoNotChangeStorageIndex()
+    {
+        var data = new SimpleStorageData();
+        Replay(data, CreateFileRecord(123, 20, 20));
+        foreach (var x in (byte[][])[CreateFileRecord(0, 1, 1), CreateFileRecord(123, -1, -21), [(byte)JournalRecordType.Value, 1], []])
+        {
+            var reader = new TinyhandReader(x);
+            Assert.False(((ITinyhandCustomJournal)data).ReadCustomRecord(ref reader));
+        }
+
+        Assert.Equal((1, 20), (data.Count, data.StorageUsage));
+        Assert.True(data.TryGetValue(123, out var size));
+        Assert.Equal(20, size);
+    }
+
+    [Fact]
     public void InvalidStorageIndexDoesNotReplaceExistingEntries()
     {
         SimpleStorageData? data = new();

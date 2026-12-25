@@ -120,6 +120,37 @@ public class RsCoderTest
         }
     }
 
+    [Theory]
+    [InlineData(8, 4)]
+    [InlineData(5, 2)]
+    public void LongShardsAreDecodedInBlocks(int n, int m)
+    {
+        var random = new Random(12345);
+        var coder = new CrystalData.RsCoder(n, m);
+        foreach (var shardLength in (int[])[16384, 32767, 32768, 32769, 50_000,])
+        {
+            var source = new byte[(shardLength * n) - (n - 1)]; // The end of the last shard is padding, which is a whole block for 32769.
+            random.NextBytes(source);
+            Assert.Equal(shardLength, coder.GetShardLength(source.Length));
+            var encoded = coder.Encode(source);
+            foreach (var first in (int[])[0, n - m,])
+            {// The first or the last data shards are missing, and contain invalid data.
+                var shards = encoded.AsSpan().ToArray();
+                var shardAvailable = new bool[n + m];
+                Array.Fill(shardAvailable, true);
+                for (var i = first; i < first + m; i++)
+                {
+                    shardAvailable[i] = false;
+                    random.NextBytes(coder.GetShard(shards.AsSpan(), source.Length, i));
+                }
+
+                Assert.True(source.AsSpan().SequenceEqual(coder.Decode(shards, shardAvailable, source.Length)));
+                Assert.True(coder.TryDecodeInPlace(shards, shardAvailable, source.Length));
+                Assert.True(source.AsSpan().SequenceEqual(shards.AsSpan(0, source.Length)));
+            }
+        }
+    }
+
     [Fact]
     public void MissingShardsAreReported()
     {

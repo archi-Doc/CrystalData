@@ -25,7 +25,7 @@ namespace CrystalData;
 /// </code>
 /// </example>
 [TinyhandObject]
-public partial class MonoData<TIdentifier, TDatum> : IMonoData<TIdentifier, TDatum>, ITinyhandSerializable<MonoData<TIdentifier, TDatum>>, ITinyhandSingleLayoutSerializable
+public partial class MonoData<TIdentifier, TDatum> : IMonoData<TIdentifier, TDatum>, ITinyhandSerializable<MonoData<TIdentifier, TDatum>>, ITinyhandCloneable<MonoData<TIdentifier, TDatum>>, ITinyhandSingleLayoutSerializable
 {
     [ValueLinkObject(Isolation = IsolationLevel.Serializable)]
     private sealed partial class Item
@@ -40,13 +40,6 @@ public partial class MonoData<TIdentifier, TDatum> : IMonoData<TIdentifier, TDat
         {
             this.Key = key;
             this.Datum = datum;
-        }
-
-        /// <summary>
-        /// Initializes a new instance of the <see cref="Item"/> class.
-        /// </summary>
-        public Item()
-        {
         }
 
         [Link(Type = ChainType.Unordered)]
@@ -168,6 +161,25 @@ public partial class MonoData<TIdentifier, TDatum> : IMonoData<TIdentifier, TDat
         }
     }
 
+    static MonoData<TIdentifier, TDatum>? ITinyhandCloneable<MonoData<TIdentifier, TDatum>>.Clone(scoped ref MonoData<TIdentifier, TDatum>? value, TinyhandSerializerOptions options)
+    {// The generated method would create an empty object, since it copies only the members with keys.
+        if (value is null)
+        {
+            return null;
+        }
+
+        using (value.lockObject.EnterScope())
+        {
+            var clone = new MonoData<TIdentifier, TDatum>(value.capacity);
+            foreach (var item in value.goshujin.QueueChain)
+            {
+                clone.goshujin.Add(new(TinyhandSerializer.Clone(item.Key, options)!, TinyhandSerializer.Clone(item.Datum, options)!));
+            }
+
+            return clone;
+        }
+    }
+
     /// <inheritdoc/>
     public int Count
     {
@@ -222,8 +234,7 @@ public partial class MonoData<TIdentifier, TDatum> : IMonoData<TIdentifier, TDat
             if (this.goshujin.KeyChain.TryGetValue(id, out var item))
             {// Update
                 item.Datum = value;
-                this.goshujin.QueueChain.Remove(item);
-                this.goshujin.QueueChain.Enqueue(item);
+                this.goshujin.QueueChain.Enqueue(item); // Moves the entry to the end.
             }
             else
             {// New

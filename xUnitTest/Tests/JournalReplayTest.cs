@@ -58,6 +58,38 @@ public partial class ReplayCounter : ITinyhandCustomJournal
     }
 }
 
+/// <summary>
+/// Records its changes in a format of its own, which starts with the same byte as the marks of missing changes.
+/// </summary>
+[TinyhandObject(Structural = true)]
+public partial class ReplayCustomFormat : ITinyhandCustomJournal
+{
+    [Key(0)]
+    public int Value { get; set; }
+
+    public void Set(int value)
+    {
+        this.Value = value;
+        if (((IStructuralObject)this).TryGetJournalWriter(out var root, out var writer))
+        {
+            writer.WriteRawUInt8((byte)JournalRecordType.Invalid);
+            writer.Write(value);
+            root.AddJournalAndDispose(ref writer);
+        }
+    }
+
+    bool ITinyhandCustomJournal.ReadCustomRecord(ref TinyhandReader reader)
+    {
+        if (!reader.TryReadJournalRecord(out var record) || record != JournalRecordType.Invalid)
+        {
+            return false;
+        }
+
+        this.Value = reader.ReadInt32();
+        return true;
+    }
+}
+
 [TinyhandObject(Structural = true)]
 public partial class ReplayCounterOwner
 {
@@ -176,6 +208,106 @@ public class JournalReplayTest
         }
     }
 
+    [Fact]
+    public async Task CustomRecordsAreNotMistakenForMissingChanges()
+    {
+        await using var scope = new RecoveryScope { HasStorage = false, HasBackgroundTask = false, };
+        var control = await scope.Start(x => x.Add<ReplayCustomFormat>());
+        await control.Store(TestContext.Current.CancellationToken);
+        control.GetCrystal<ReplayCustomFormat>().Data.Set(1_000_000);
+        control.GetCrystal<ReplayCustomFormat>().Data.Set(2_000_000);
+        await scope.Crash();
+        control = await scope.Start(x => x.Add<ReplayCustomFormat>());
+        Assert.Equal(2_000_000, control.GetCrystal<ReplayCustomFormat>().Data.Value);
+    }
+
+    [Theory]
+    [InlineData(false, false, null)]
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, null)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    public async Task CustomRecordsAreAppliedOnceIfTheLatestSnapshotIsDamaged(bool isRoot, bool isClean, bool? isMissing)
+    {// The older snapshot is restored with the journal, which is read file by file. A later file can be missing or damaged.
+        await using var scope = new RecoveryScope { NumberOfHistoryFiles = 2, HasStorage = false, JournalFileLength = 1, };
+        var control = await scope.Start(Register, false);
+        Add(1);
+        await control.Store(TestContext.Current.CancellationToken);
+        Add(10);
+        await control.Store(TestContext.Current.CancellationToken);
+        var files = Directory.GetFiles(scope.JournalDirectory).ToHashSet();
+        Add(100);
+        await control.StoreJournal();
+        files.UnionWith(Directory.GetFiles(scope.JournalDirectory));
+        Add(1_000);
+        await control.StoreJournal();
+        var lostFile = Assert.Single(Directory.GetFiles(scope.JournalDirectory), x => !files.Contains(x));
+        Add(10_000);
+        if (isClean)
+        {// The snapshots of the shutdown are deleted, so the two latest ones that remain precede the last changes.
+            var snapshots = Directory.GetFiles(scope.DataDirectory).ToDictionary(x => x, File.ReadAllBytes);
+            await scope.Stop();
+            foreach (var x in Directory.GetFiles(scope.DataDirectory))
+            {
+                File.Delete(x);
+            }
+
+            foreach (var x in snapshots)
+            {
+                await File.WriteAllBytesAsync(x.Key, x.Value, TestContext.Current.CancellationToken);
+            }
+        }
+        else
+        {
+            await scope.Crash();
+        }
+
+        foreach (var x in (string[])[nameof(ReplayCounter), nameof(ReplayCounterOwner),])
+        {
+            await File.WriteAllTextAsync(scope.GetSnapshots(scope.DataDirectory, x)[^1], "Damaged", TestContext.Current.CancellationToken);
+        }
+
+        if (isMissing == true)
+        {
+            File.Delete(lostFile);
+        }
+        else if (isMissing == false)
+        {
+            await File.WriteAllBytesAsync(lostFile, new byte[new FileInfo(lostFile).Length], TestContext.Current.CancellationToken);
+        }
+
+        control = await scope.Start(Register);
+        var expected = isMissing is null ? 11_111 : 111;
+        Assert.Equal(expected, GetCount());
+
+        // New changes can be restored after the data has been saved.
+        await control.Store(TestContext.Current.CancellationToken);
+        Add(5);
+        await scope.Crash();
+        control = await scope.Start(Register);
+        Assert.Equal(expected + 5, GetCount());
+
+        ReplayCounter GetCounter()
+            => isRoot ? control.GetCrystal<ReplayCounter>().Data : control.GetCrystal<ReplayCounterOwner>().Data.Counter;
+
+        int GetCount()
+            => GetCounter().Count;
+
+        void Add(int value)
+        {
+            control.GetCrystal<ReplayCounter>().Data.Add(value);
+            control.GetCrystal<ReplayCounterOwner>().Data.Counter.Add(value);
+        }
+
+        static void Register(RecoveryScope.Registration registration)
+        {
+            registration.Add<ReplayCounter>();
+            registration.Add<ReplayCounterOwner>();
+        }
+    }
+
     [Theory]
     [InlineData(false, SaveFormat.Utf8)]
     [InlineData(false, SaveFormat.Binary)]
@@ -259,6 +391,25 @@ public class JournalReplayTest
         Assert.False(await control.TestAllJournals());
     }
 
+    [Fact]
+    public async Task RecordThatIsTooLargeIsNotAdded()
+    {
+        await using var scope = new RecoveryScope { HasStorage = false, };
+        var control = await scope.Start(x => x.Add<RecoveryData>());
+        var journal = control.Journal!;
+        var position = journal.GetCurrentPosition();
+        Assert.Equal(0ul, Add(journal.MaxRecordLength - 3)); // The header has 4 bytes.
+        Assert.Equal(position, journal.GetCurrentPosition());
+        Assert.Equal(position + (ulong)journal.MaxRecordLength, Add(journal.MaxRecordLength - 4));
+
+        ulong Add(int length)
+        {
+            journal.GetWriter(JournalType.Waypoint, out var writer);
+            writer.WriteRaw(new byte[length]);
+            return journal.Add(ref writer);
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -280,14 +431,22 @@ public class JournalReplayTest
 
         await scope.Crash();
         control = await scope.Start(Register);
-        Assert.Equal(isSaved ? text : string.Empty, control.GetCrystal<ReplayText>().Data.Text);
-        Assert.Equal(isSaved ? text : string.Empty, (await control.GetCrystal<ReplayRoot>().Data.Text.TryGet())?.Text ?? string.Empty);
+        AssertText(control.GetCrystal<ReplayText>().Data.Text);
+        AssertText((await control.GetCrystal<ReplayRoot>().Data.Text.TryGet())?.Text ?? string.Empty);
 
         // Subsequent changes are recorded.
         control.GetCrystal<ReplayText>().Data.Text = "b";
         await scope.Crash();
         control = await scope.Start(Register);
         Assert.Equal("b", control.GetCrystal<ReplayText>().Data.Text);
+
+        void AssertText(string actual)
+        {
+            if (isSaved || actual.Length > 0)
+            {// The background task saves large changes immediately, so they may also have been saved in the other case.
+                Assert.Equal(text, actual);
+            }
+        }
 
         static void Register(RecoveryScope.Registration registration)
         {

@@ -16,6 +16,12 @@ public class Program
 {
     public static void Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "quick")
+        {// Quick measurement without BenchmarkDotNet: dotnet run -c Release --project Benchmark/Benchmark.csproj -- quick
+            QuickMeasure.Run(args.Length > 1 && args[1] == "runs").GetAwaiter().GetResult();
+            return;
+        }
+
         DebugRun<RsCoderBenchmark>();
 
         // var summary = BenchmarkRunner.Run<TestBenchmark>();

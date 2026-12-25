@@ -158,7 +158,7 @@ public class StoragePointTest
         g.StringStorage.Set("Test String");
         // await g.StringStorage.DeleteData();
 
-        await crystal.StoreData(StoreMode.ForceRelease);
+        await TestHelper.Release(crystal);
         // await crystal.CrystalControl.StoreAndRelease();
 
         g.StringStorage.Set("Test String2");

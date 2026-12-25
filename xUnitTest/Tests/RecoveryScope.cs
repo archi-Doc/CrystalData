@@ -44,6 +44,11 @@ internal sealed class RecoveryScope : IAsyncDisposable
     public bool UseQuery { get; set; }
 
     /// <summary>
+    /// Gets or sets a value indicating whether the background task is executed. Otherwise, restored data is only saved by the test, even if it was requested by the start.
+    /// </summary>
+    public bool HasBackgroundTask { get; set; } = true;
+
+    /// <summary>
     /// Gets the interval at which the journal is saved in the background (milliseconds).
     /// </summary>
     public int JournalSaveInterval { get; init; } = int.MaxValue;
@@ -112,13 +117,19 @@ internal sealed class RecoveryScope : IAsyncDisposable
         };
     }
 
-    public async Task<CrystalControl> Start(Action<Registration> register)
+    /// <summary>
+    /// Starts a session, and loads the data.
+    /// </summary>
+    /// <param name="register">Registers the crystals.</param>
+    /// <param name="hasBackgroundTask"><see langword="false"/> if the background task must not save any data in this session, not even during the start.</param>
+    /// <returns>The control of the session.</returns>
+    public async Task<CrystalControl> Start(Action<Registration> register, bool hasBackgroundTask = true)
     {
-        Assert.Equal(CrystalResult.Success, await this.TryStart(register));
+        Assert.Equal(CrystalResult.Success, await this.TryStart(register, hasBackgroundTask));
         return this.control!;
     }
 
-    public async Task<CrystalResult> TryStart(Action<Registration> register)
+    public async Task<CrystalResult> TryStart(Action<Registration> register, bool hasBackgroundTask = true)
     {
         var product = new CrystalUnit.Builder().ConfigureCrystal(context =>
         {
@@ -136,19 +147,24 @@ internal sealed class RecoveryScope : IAsyncDisposable
         this.ServiceProvider = product.Context.ServiceProvider;
         this.control = this.ServiceProvider.GetRequiredService<CrystalControl>();
         this.Preparing?.Invoke(this.control);
+        if (!hasBackgroundTask || !this.HasBackgroundTask)
+        {// The task ends as soon as it is started.
+            this.GetBackgroundTask().RequestTermination();
+        }
+
         return await this.control.PrepareAndLoad(this.UseQuery, this.LoadCrystals);
     }
 
     /// <summary>
     /// Terminates the session normally.
     /// </summary>
-    /// <param name="isClean">Whether all changes are saved, so that the next session starts without replaying the journal.</param>
+    /// <param name="isClean">Whether all changes are saved, so that the next session starts without replaying the journal, or <see langword="null"/> if this is not known.</param>
     /// <returns>A task that represents the asynchronous operation.</returns>
-    public async Task Stop(bool isClean = true)
+    public async Task Stop(bool? isClean = true)
     {
         await this.control!.StoreAndRip(TestContext.Current.CancellationToken);
         this.control = null;
-        if (this.Options.SupplementFile is null)
+        if (isClean is not null && this.Options.SupplementFile is null)
         {
             Assert.Equal(isClean, File.Exists(Path.Combine(this.directory, CrystalSupplement.DefaultSupplementFileName + CrystalSupplement.RipSuffix)));
         }
@@ -162,23 +178,50 @@ internal sealed class RecoveryScope : IAsyncDisposable
     public async Task Crash(bool storeJournal = true)
     {
         // The directory cannot be copied at once, so the data must not be saved in the background in the meantime.
-        var core = (ExecutionCore)typeof(CrystalControl).GetField("crystalControlCore", PrivateFlags)!.GetValue(this.control)!;
-        core.RequestTermination();
-        Assert.True(await core.WaitForTerminationAsync(TimeSpan.FromSeconds(10), cancellationToken: TestContext.Current.CancellationToken));
-
+        await this.StopBackgroundTask();
         if (storeJournal)
         {
             await this.control!.StoreJournal();
         }
 
         // The files are restored after the termination, since the journal is saved while it is being terminated.
+        // The tasks of CrystalData (e.g. the journal) belong to an independent group, which is not terminated with the root: they would continue to write files.
+        // The task of the journal could also merge files while they are being copied.
+        var journal = this.control!.Journal; // Null if the start has failed.
+        SemaphoreLock[] locks = journal is null ? [] : [GetLock("storeLock"), GetLock("backupLock")];
+        foreach (var x in locks)
+        {
+            await x.EnterAsync(TestContext.Current.CancellationToken);
+        }
+
         await this.WaitForFiler();
         var copy = this.directory + "-copy";
         CopyDirectory(this.directory, copy);
+        foreach (var x in locks)
+        {
+            x.Exit();
+        }
+
+        var group = this.control!.Root.IndependentGroup.GetOrAddGroup(CrystalExtensions.GroupIndependence, CrystalExtensions.GroupName);
+        group.RequestTermination();
+        Assert.True(await group.WaitForTerminationAsync(TimeSpan.FromSeconds(10), cancellationToken: TestContext.Current.CancellationToken));
         Assert.True(await this.control!.Root.WaitForTerminationAsync(TimeSpan.FromSeconds(10), cancellationToken: TestContext.Current.CancellationToken));
         this.control = null;
-        Directory.Delete(this.directory, true);
-        Directory.Move(copy, this.directory);
+        TestHelper.MoveDirectory(copy, this.directory);
+
+        SemaphoreLock GetLock(string name)
+            => (SemaphoreLock)journal!.GetType().GetField(name, PrivateFlags)!.GetValue(journal)!;
+    }
+
+    /// <summary>
+    /// Stops the automatic saves and the limit of the journal for the current session, so that the files do not depend on the speed of the computer.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous operation.</returns>
+    public async Task StopBackgroundTask()
+    {
+        var core = this.GetBackgroundTask();
+        core.RequestTermination();
+        Assert.True(await core.WaitForTerminationAsync(TimeSpan.FromSeconds(10), cancellationToken: TestContext.Current.CancellationToken));
     }
 
     /// <summary>
@@ -199,8 +242,7 @@ internal sealed class RecoveryScope : IAsyncDisposable
     public void RestoreFrom(string name)
     {
         Assert.Null(this.control);
-        Directory.Delete(this.directory, true);
-        Directory.Move(this.GetCopy(name), this.directory);
+        TestHelper.MoveDirectory(this.GetCopy(name), this.directory);
     }
 
     /// <summary>
@@ -210,8 +252,11 @@ internal sealed class RecoveryScope : IAsyncDisposable
     public async Task LimitJournal()
     {
         var limiter = typeof(CrystalControl).GetField("journalLimiter", PrivateFlags)!.GetValue(this.control)!;
+        var storeLock = (SemaphoreLock)typeof(CrystalControl).GetField("storeLock", PrivateFlags)!.GetValue(this.control)!;
         for (var i = 0; i < 4; i++)
         {// After an unclean shutdown, each call reads a part of the journal.
+            await storeLock.EnterAsync(TestContext.Current.CancellationToken); // Process() has no effect while the background task is limiting the journal.
+            storeLock.Exit();
             limiter.GetType().GetField("nextTime", PrivateFlags)!.SetValue(limiter, 0);
             await (Task)limiter.GetType().GetMethod("Process")!.Invoke(limiter, null)!;
         }
@@ -278,6 +323,37 @@ internal sealed class RecoveryScope : IAsyncDisposable
         => Directory.GetDirectories(directory ?? this.StorageDirectory).SelectMany(Directory.GetFiles).ToArray();
 
     /// <summary>
+    /// Gets the files that the latest saved map of the storage refers to. Without a journal, the data of other files is not found after a crash.
+    /// </summary>
+    /// <returns>The file paths, or an empty array if there is no map that can be read at present.</returns>
+    public string[] GetFilesInSavedMap()
+    {
+        try
+        {
+            var snapshots = this.GetSnapshots(this.StorageDirectory, StorageMap.FileName);
+            if (snapshots.Length == 0)
+            {
+                return [];
+            }
+
+            using var stream = new FileStream(snapshots[^1], FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var bytes = new byte[stream.Length];
+            stream.ReadExactly(bytes);
+            if (SerializeHelper.TryDeserialize<StorageMap>(bytes, SaveFormat.Binary, false, default).Data is not { } map)
+            {
+                return [];
+            }
+
+            var files = (uint[])typeof(StorageMap).GetMethod("GetReferencedFiles", PrivateFlags)!.Invoke(map, [null])!;
+            return files.Select(x => Path.Combine(this.StorageDirectory, (x >> 24).ToString("x2"), (x & 0xFF_FFFF).ToString("x6"))).ToArray();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {// The map is being written or deleted.
+            return [];
+        }
+    }
+
+    /// <summary>
     /// Gets the snapshots of the specified data, ordered by position.
     /// </summary>
     /// <param name="directory">The directory that contains the snapshots.</param>
@@ -318,6 +394,9 @@ internal sealed class RecoveryScope : IAsyncDisposable
             CopyDirectory(x, Path.Combine(destination, Path.GetFileName(x)));
         }
     }
+
+    private ExecutionCore GetBackgroundTask()
+        => (ExecutionCore)typeof(CrystalControl).GetField("crystalControlCore", PrivateFlags)!.GetValue(this.control)!;
 
     private bool IsCleaning()
     {

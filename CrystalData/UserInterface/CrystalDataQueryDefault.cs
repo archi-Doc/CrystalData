@@ -73,10 +73,10 @@ internal class CrystalDataQueryDefault : ICrystalDataQuery
     }
 
     private Task<YesOrNo> RequestYesOrNo(ulong hash, object obj1)
-       => this.RequestYesOrNoInternal(string.Format(HashedString.Get(hash), obj1));
+       => this.RequestYesOrNoInternal(HashedString.Get(hash, obj1));
 
     private Task<YesOrNo> RequestYesOrNo(ulong hash, object obj1, object obj2)
-       => this.RequestYesOrNoInternal(string.Format(HashedString.Get(hash), obj1, obj2));
+       => this.RequestYesOrNoInternal(HashedString.Get(hash, obj1, obj2));
 
     #endregion
 }
